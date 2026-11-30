@@ -14,7 +14,7 @@ on:
 jobs:
   build-ipa:
     name: Build Unsigned iOS IPA (SideStore / iLoader Compatible)
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     permissions:
       contents: write
 
