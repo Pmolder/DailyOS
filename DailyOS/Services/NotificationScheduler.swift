@@ -529,7 +529,7 @@ final class NotificationScheduler: ObservableObject {
                 guard manager.authorizationState == .authorized else { return }
 
                 let time = Alarm.Schedule.Relative.Time(hour: alarm.hour, minute: alarm.minute)
-                let weekdays = mapToLocaleWeekdays(alarm.repeatDays)
+                let weekdays = mapToLocaleWeekdays(Array(alarm.repeatDays))
                 let recurrence: Alarm.Schedule.Relative.Recurrence = weekdays.isEmpty
                     ? .weekly([.monday, .tuesday, .wednesday, .thursday, .friday, .saturday, .sunday])
                     : .weekly(weekdays)
