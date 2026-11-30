@@ -3,12 +3,15 @@ import SwiftData
 import AVFoundation
 import CoreMotion
 import EventKit
+import Photos
+import UserNotifications
 import UniformTypeIdentifiers
 import UIKit
 
 /// Midnight Obsidian Settings Tab: Daily Notifications, Connected Sources, Wake QR, Brain Games, Backup & Factory Reset.
 struct SettingsView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject private var alarmEngine = AlarmEngine.shared
     @ObservedObject private var notificationScheduler = NotificationScheduler.shared
@@ -59,10 +62,11 @@ struct SettingsView: View {
     @State private var showingFileImporter: Bool = false
     @State private var exportDocument = DailyOSBackupDocument()
 
-    // Permissions (populated lazily in .onAppear so no hardware APIs run at init time)
+    // Permissions (populated lazily in .onAppear and scenePhase == .active so no hardware APIs run at init time)
     @State private var cameraAuthStatus: AVAuthorizationStatus = .notDetermined
-    @State private var motionStatusText: String = "Not Requested"
+    @State private var calendarAuthStatus: EKAuthorizationStatus = .notDetermined
     @State private var motionAuthStatus: CMAuthorizationStatus = .notDetermined
+    @State private var photosAuthStatus: PHAuthorizationStatus = .notDetermined
 
     var body: some View {
         NavigationStack {
@@ -131,10 +135,14 @@ struct SettingsView: View {
                 googleClientIDInput = googleAuth.clientID
                 geminiKeyInput = KeychainService.loadGeminiAPIKey()
                 offlineFallbackEnabled = KeychainService.offlineVisionFallbackEnabled
-                cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
-                motionAuthStatus = CMPedometer.authorizationStatus()
-                motionStatusText = StepCounterManager.authorizationStatusText
+                refreshAllPermissionStatuses()
                 alarmEngine.refreshGuidedAccessStatus()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    refreshAllPermissionStatuses()
+                    alarmEngine.refreshGuidedAccessStatus()
+                }
             }
             .sheet(isPresented: $showingQRRegistrationSheet) {
                 WakeQRRegistrationSheet { scannedPayload in
@@ -278,33 +286,58 @@ struct SettingsView: View {
         .buttonStyle(MidnightPressStyle())
     }
 
-    // MARK: - 0b. Weekly Winter Arc Recap Entry Row
+    // MARK: - 0b. Weekly Winter Arc Recap Entry Row (Sundays Only)
+
+    private var isWeeklyRecapUnlockedToday: Bool {
+        Calendar.current.component(.weekday, from: Date()) == 1
+    }
 
     private var weeklyRecapEntryCard: some View {
-        Button {
+        let unlocked = isWeeklyRecapUnlockedToday
+        return Button {
+            guard unlocked else { return }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             showingWeeklyRecap = true
         } label: {
             HStack(spacing: 12) {
-                iconBadge("sparkles", color: DailyOSTheme.indigoGlow)
+                iconBadge(
+                    unlocked ? "sparkles" : "lock.fill",
+                    color: unlocked ? DailyOSTheme.indigoGlow : DailyOSTheme.eyebrow
+                )
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Weekly Winter Arc Recap")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(unlocked ? Color.white : Color.white.opacity(0.65))
                     Text("7-day score, habits, focus hours & 9:16 story card")
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(DailyOSTheme.eyebrow)
                         .lineLimit(1)
                 }
                 Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(DailyOSTheme.eyebrow)
+                if unlocked {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(DailyOSTheme.eyebrow)
+                } else {
+                    Text("Sunday")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(DailyOSTheme.eyebrow)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.06), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
+                }
             }
             .padding(18)
-            .ambientCard(accent: DailyOSTheme.indigoGlow, cornerRadius: 22, washOpacity: 0.08)
+            .ambientCard(
+                accent: unlocked ? DailyOSTheme.indigoGlow : Color.white,
+                cornerRadius: 22,
+                washOpacity: unlocked ? 0.08 : 0.02
+            )
         }
         .buttonStyle(MidnightPressStyle())
+        .disabled(!unlocked)
+        .opacity(unlocked ? 1.0 : 0.55)
     }
 
     // MARK: - 0c. Focus Photo Proof Settings Card
@@ -869,6 +902,73 @@ struct SettingsView: View {
 
     // MARK: - 6. Permissions & System Status Card
 
+    private enum UnifiedPermissionState {
+        case granted
+        case pending
+        case denied
+
+        var label: String {
+            switch self {
+            case .granted: return "Granted"
+            case .pending: return "Pending"
+            case .denied: return "Denied"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .granted: return DailyOSTheme.emerald
+            case .pending: return DailyOSTheme.solarAccent
+            case .denied: return Color(hex: "#FF6B6B")
+            }
+        }
+    }
+
+    private var notificationsPermissionState: UnifiedPermissionState {
+        switch notificationScheduler.authorizationStatus {
+        case .authorized, .provisional, .ephemeral: return .granted
+        case .denied: return .denied
+        case .notDetermined: return .pending
+        @unknown default: return .pending
+        }
+    }
+
+    private var cameraPermissionState: UnifiedPermissionState {
+        switch cameraAuthStatus {
+        case .authorized: return .granted
+        case .denied, .restricted: return .denied
+        case .notDetermined: return .pending
+        @unknown default: return .pending
+        }
+    }
+
+    private var calendarPermissionState: UnifiedPermissionState {
+        switch calendarAuthStatus {
+        case .fullAccess, .authorized, .writeOnly: return .granted
+        case .denied, .restricted: return .denied
+        case .notDetermined: return .pending
+        @unknown default: return .pending
+        }
+    }
+
+    private var motionPermissionState: UnifiedPermissionState {
+        switch motionAuthStatus {
+        case .authorized: return .granted
+        case .denied, .restricted: return .denied
+        case .notDetermined: return .pending
+        @unknown default: return .pending
+        }
+    }
+
+    private var photosPermissionState: UnifiedPermissionState {
+        switch photosAuthStatus {
+        case .authorized, .limited: return .granted
+        case .denied, .restricted: return .denied
+        case .notDetermined: return .pending
+        @unknown default: return .pending
+        }
+    }
+
     private var permissionsStatusCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("PERMISSIONS & SYSTEM STATUS")
@@ -884,52 +984,115 @@ struct SettingsView: View {
 
             Divider().overlay(DailyOSTheme.hairline)
 
-            statusRow(
+            permissionRow(
                 icon: "bell.badge.fill",
                 iconColor: DailyOSTheme.skyGlow,
                 title: "Notifications",
-                value: notificationScheduler.authorizationStatus == .authorized
-                    ? "Authorized (\(notificationScheduler.totalPendingCount)/64)"
-                    : "Not Authorized",
-                valueColor: notificationScheduler.authorizationStatus == .authorized ? DailyOSTheme.emerald : DailyOSTheme.solarAccent
-            )
+                subtitle: notificationsPermissionState == .granted
+                    ? "\(notificationScheduler.totalPendingCount)/64 scheduled"
+                    : nil,
+                state: notificationsPermissionState
+            ) {
+                switch notificationsPermissionState {
+                case .pending:
+                    Task {
+                        _ = await notificationScheduler.requestAuthorizationIfNeeded()
+                        refreshAllPermissionStatuses()
+                    }
+                case .denied:
+                    openSystemSettings()
+                case .granted:
+                    break
+                }
+            }
 
             Divider().overlay(DailyOSTheme.hairline)
 
-            statusRow(
+            permissionRow(
                 icon: "camera.fill",
                 iconColor: DailyOSTheme.solarAccent,
-                title: "Camera (Squats, QR & Proof)",
-                value: cameraAuthStatus == .authorized ? "Authorized" : "Pending",
-                valueColor: cameraAuthStatus == .authorized ? DailyOSTheme.emerald : DailyOSTheme.solarAccent
-            )
+                title: "Camera",
+                subtitle: "Squats, QR & Photo Proof",
+                state: cameraPermissionState
+            ) {
+                switch cameraPermissionState {
+                case .pending:
+                    AVCaptureDevice.requestAccess(for: .video) { _ in
+                        Task { @MainActor in
+                            refreshAllPermissionStatuses()
+                        }
+                    }
+                case .denied:
+                    openSystemSettings()
+                case .granted:
+                    break
+                }
+            }
 
             Divider().overlay(DailyOSTheme.hairline)
 
-            statusRow(
+            permissionRow(
+                icon: "calendar",
+                iconColor: Color(hex: "#A78BFA"),
+                title: "Calendar",
+                subtitle: "Apple Calendar Focus Blocks",
+                state: calendarPermissionState
+            ) {
+                switch calendarPermissionState {
+                case .pending:
+                    Task {
+                        await focusManager.requestAppleCalendarAccess()
+                        refreshAllPermissionStatuses()
+                    }
+                case .denied:
+                    openSystemSettings()
+                case .granted:
+                    break
+                }
+            }
+
+            Divider().overlay(DailyOSTheme.hairline)
+
+            permissionRow(
                 icon: "figure.walk",
                 iconColor: Color(hex: "#2DD4BF"),
-                title: "Motion & Fitness (Steps)",
-                value: motionStatusText,
-                valueColor: motionAuthStatus == .authorized ? DailyOSTheme.emerald : DailyOSTheme.solarAccent
-            )
-
-            if motionAuthStatus == .notDetermined {
-                Button {
-                    StepCounterManager.requestMotionPermission()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        motionAuthStatus = CMPedometer.authorizationStatus()
-                        motionStatusText = StepCounterManager.authorizationStatusText
+                title: "Motion & Fitness",
+                subtitle: "Steps Wake Mission",
+                state: motionPermissionState
+            ) {
+                switch motionPermissionState {
+                case .pending:
+                    StepCounterManager.requestMotionPermission {
+                        refreshAllPermissionStatuses()
                     }
-                } label: {
-                    Text("Request Motion & Fitness Permission")
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .foregroundStyle(DailyOSTheme.skyGlow)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(DailyOSTheme.skyGlow.opacity(0.14), in: Capsule())
+                case .denied:
+                    openSystemSettings()
+                case .granted:
+                    break
                 }
-                .buttonStyle(.plain)
+            }
+
+            Divider().overlay(DailyOSTheme.hairline)
+
+            permissionRow(
+                icon: "photo.on.rectangle.angled",
+                iconColor: DailyOSTheme.indigoGlow,
+                title: "Photos",
+                subtitle: "Weekly Recap Story Card",
+                state: photosPermissionState
+            ) {
+                switch photosPermissionState {
+                case .pending:
+                    PHPhotoLibrary.requestAuthorization(for: .addOnly) { _ in
+                        Task { @MainActor in
+                            refreshAllPermissionStatuses()
+                        }
+                    }
+                case .denied:
+                    openSystemSettings()
+                case .granted:
+                    break
+                }
             }
 
             Divider().overlay(DailyOSTheme.hairline)
@@ -998,6 +1161,70 @@ struct SettingsView: View {
         }
     }
 
+    private func permissionRow(
+        icon: String,
+        iconColor: Color,
+        title: String,
+        subtitle: String?,
+        state: UnifiedPermissionState,
+        onTap: @escaping () -> Void
+    ) -> some View {
+        let isActionable = state != .granted
+        return Button {
+            guard isActionable else { return }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onTap()
+        } label: {
+            HStack(spacing: 12) {
+                iconBadge(icon, color: iconColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .medium, design: .rounded))
+                        .foregroundStyle(Color.white)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(DailyOSTheme.eyebrow)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                HStack(spacing: 5) {
+                    Text(state.label)
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(state.color)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(state.color.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(state.color.opacity(0.28), lineWidth: 1))
+                    if isActionable {
+                        Image(systemName: state == .denied ? "arrow.up.right" : "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(DailyOSTheme.eyebrow)
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isActionable)
+    }
+
+    private func refreshAllPermissionStatuses() {
+        cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        calendarAuthStatus = EKEventStore.authorizationStatus(for: .event)
+        motionAuthStatus = CMPedometer.authorizationStatus()
+        photosAuthStatus = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        Task {
+            await notificationScheduler.refreshAuthorizationStatus()
+        }
+    }
+
+    private func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
     private func refreshQRState() {
         isWakeQRRegistered = WakeQRStorage.isRegistered
         wakeQRTruncated = WakeQRStorage.truncatedDisplay
@@ -1005,7 +1232,7 @@ struct SettingsView: View {
 
     private var installedVersionDisplay: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.1"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "24"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "25"
         return "v\(short) (Build \(build))"
     }
 

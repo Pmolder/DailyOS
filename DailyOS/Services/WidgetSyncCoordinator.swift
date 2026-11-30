@@ -90,7 +90,12 @@ enum WidgetSyncCoordinator {
         }
 
         let todayTasks = store.fetchFocusTasks(dayKey: todayKey)
-        let linkedIDs = Set(todayTasks.compactMap(\.googleCalendarEventID).filter { !$0.isEmpty })
+        let tomorrowDate = cal.date(byAdding: .day, value: 1, to: today) ?? today.addingTimeInterval(86400)
+        let tomorrowKey = HabitItem.dateKey(for: tomorrowDate)
+        let tomorrowTasks = store.fetchFocusTasks(dayKey: tomorrowKey)
+        let horizonTasks = todayTasks + tomorrowTasks
+        let linkedIDs = Set(horizonTasks.compactMap(\.googleCalendarEventID).filter { !$0.isEmpty })
+
         let todayCalBlocks = FocusAccountabilityManager.shared.upcomingBlocks.filter { block in
             guard block.dayKey == todayKey else { return false }
             if let rID = block.remoteEventID, linkedIDs.contains(rID) { return false }
@@ -106,6 +111,42 @@ enum WidgetSyncCoordinator {
         )
         let globalStreak = HabitMetricsEngine.globalStreakSummary(habits: allHabits, allLogs: allLogs)
 
+        // Assemble 24-hour chronological schedule blocks for Zero-Touch Lock Screen Schedule Widget
+        let horizonEnd = today.addingTimeInterval(24 * 3600)
+        var scheduleBlocks: [WidgetScheduleBlock] = []
+        for task in horizonTasks {
+            guard let start = task.startTime else { continue }
+            let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
+            guard end > today.addingTimeInterval(-300) && start <= horizonEnd else { continue }
+            scheduleBlocks.append(
+                WidgetScheduleBlock(
+                    id: task.id.uuidString,
+                    title: task.title,
+                    startDate: start,
+                    endDate: end,
+                    isWorkSession: task.isWorkSession,
+                    isCompleted: task.isCompleted
+                )
+            )
+        }
+        for block in FocusAccountabilityManager.shared.upcomingBlocks where !block.isAllDay {
+            if let rID = block.remoteEventID, linkedIDs.contains(rID) { continue }
+            guard block.endDate > today.addingTimeInterval(-300) && block.startDate <= horizonEnd else { continue }
+            let isWork = CalendarWorkModeStore.shared.isWorkSession(block)
+            let isDone = CalendarEventCompletionStore.shared.isCompleted(block)
+            scheduleBlocks.append(
+                WidgetScheduleBlock(
+                    id: block.id,
+                    title: block.title,
+                    startDate: block.startDate,
+                    endDate: block.endDate,
+                    isWorkSession: isWork,
+                    isCompleted: isDone
+                )
+            )
+        }
+        scheduleBlocks.sort { $0.startDate < $1.startDate }
+
         let snapshot = WidgetSnapshot(
             updatedAt: Date(),
             todayKey: todayKey,
@@ -119,7 +160,8 @@ enum WidgetSyncCoordinator {
             habitsTotal: score.habitsTotal,
             todoPercent: score.todoPercent,
             todoDone: score.todoCompleted,
-            todoTotal: score.todoTotal
+            todoTotal: score.todoTotal,
+            todayScheduleBlocks: scheduleBlocks
         )
 
         WidgetBridge.saveSnapshot(snapshot)

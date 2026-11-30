@@ -78,15 +78,6 @@ struct TaskEscalationSheet: View {
                             .foregroundStyle(Color.white)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 24)
-
-                        if !escalation.cue.isEmpty {
-                            Text(escalation.cue)
-                                .font(.system(size: 14, weight: .medium, design: .rounded))
-                                .foregroundStyle(DailyOSTheme.eyebrow)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 32)
-                        }
                     }
 
                     // Minimal Volume Ramp Hairline (1% → 50% over 30s)

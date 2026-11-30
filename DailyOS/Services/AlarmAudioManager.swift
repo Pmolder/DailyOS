@@ -390,9 +390,12 @@ final class AlarmAudioManager: ObservableObject {
         penaltyResumeDate = nil
     }
 
-    /// Permanently stops all wake audio & haptics, resets saved penalty progress, plays chime + "Good morning".
+    /// Permanently stops all wake audio & haptics, resets saved penalty progress, and transitions silently.
     func completeWakeMissionAndCelebrate() {
         stopWakeAudioOnly()
+        completionChimePlayer?.stop()
+        completionChimePlayer = nil
+        speechSynthesizer.stopSpeaking(at: .immediate)
         silentPlayer?.stop()
         volumeController.stopVolumeControl()
 
@@ -408,35 +411,16 @@ final class AlarmAudioManager: ObservableObject {
         wakePhaseIndex = 0
         currentTargetVolumeFraction = 0.0
         resetSavedRampProgress()
-        escalationPhaseLabel = "WAKE COMPLETE"
+        escalationPhaseLabel = "Good morning"
 
         setIdleTimerDisabled(false)
-        playGoodMorningChimeAndSpeech()
-    }
 
-    private func playGoodMorningChimeAndSpeech() {
+        // Complete silence when the wake alarm finishes — deactivate audio session cleanly.
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            try session.setActive(true)
+            try AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         } catch {
-            print("[AlarmAudioManager] Speech session error: \(error.localizedDescription)")
+            // Ignore deactivation errors if another app holds audio.
         }
-
-        if let chimeURL = WavFileSynthesizer.resolveSoundURL(fileName: "good_morning_chime.wav"),
-           let chime = try? AVAudioPlayer(contentsOf: chimeURL) {
-            chime.volume = 0.85
-            chime.prepareToPlay()
-            chime.play()
-            completionChimePlayer = chime
-        }
-
-        let utterance = AVSpeechUtterance(string: "Good morning")
-        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
-        utterance.rate = 0.48
-        utterance.volume = 1.0
-        speechSynthesizer.stopSpeaking(at: .immediate)
-        speechSynthesizer.speak(utterance)
     }
 
     private func startWakeHapticLoop() {
@@ -529,7 +513,7 @@ final class AlarmAudioManager: ObservableObject {
         startFocusWarningTimers()
     }
 
-    /// Starts the scheduled Task 3-Min Escalation audio ramp: 1% → 50% hardware volume smoothly over 30 seconds.
+    /// Starts the scheduled Work Task 3-Min Escalation audio ramp: 0% → 50% hardware volume smoothly over 30 seconds.
     func startTaskEscalationRamp() {
         guard !isWakeSirenActive else { return }
         stopPreview()
@@ -541,14 +525,14 @@ final class AlarmAudioManager: ObservableObject {
         focusStartDate = Date()
         focusWarningElapsedSeconds = 0
         focusWarningMaxVolume = 0.50
-        focusWarningVolumeFraction = 0.01
+        focusWarningVolumeFraction = 0.00
 
         setIdleTimerDisabled(true)
         activateOverridePlaybackSession()
         startFocusAudioPlayer(
-            initialGain: SystemVolumeController.logarithmicPlayerGain(normalizedProgress: 0.02, maxGain: 0.85)
+            initialGain: SystemVolumeController.logarithmicPlayerGain(normalizedProgress: 0.01, maxGain: 0.85)
         )
-        volumeController.startRamp(from: 0.01, to: 0.50, duration: 30.0)
+        volumeController.startRamp(from: 0.00, to: 0.50, duration: 30.0)
         startFocusWarningTimers()
     }
 

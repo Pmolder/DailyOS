@@ -505,6 +505,7 @@ struct DailyOSWidgetsBundle: WidgetBundle {
         DailyCheckInWidget()
         HabitMatrixWidget()
         TodayScoreWidget()
+        LockScreenScheduleWidget()
         FocusLiveActivityWidget()
     }
 }

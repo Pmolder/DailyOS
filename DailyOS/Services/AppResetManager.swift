@@ -49,6 +49,7 @@ enum AppResetManager {
         KeychainService.deleteGeminiAPIKey()
         WakeQRStorage.clear()
         CalendarEventCompletionStore.shared.clearAll()
+        CalendarWorkModeStore.shared.clearAll()
         CalendarPhotoProofStore.clearAll()
         PhotoProofLogStore.clearAll()
         WakeStatsStore.clearAll()

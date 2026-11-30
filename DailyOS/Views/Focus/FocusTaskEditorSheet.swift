@@ -9,6 +9,7 @@ struct FocusTaskEditorSheet: View {
 
     let existingTask: FocusTaskItem?
     let initialDate: Date
+    var initialStartTime: Date? = nil
 
     @State private var title: String = ""
     @State private var location: String = ""
@@ -18,9 +19,11 @@ struct FocusTaskEditorSheet: View {
     @State private var startTime: Date = Date()
     @State private var durationMinutes: Int = 60
     @State private var showingCustomDurationStepper: Bool = false
+    @State private var isWorkSession: Bool = false
     @State private var requiresPhotoProof: Bool = false
     @State private var syncToGoogleCalendar: Bool = GoogleCalendarService.isAutoSyncEnabled
     @Namespace private var scheduleModeNS
+    @Namespace private var taskModeNS
 
     private let durationPresets: [(label: String, mins: Int)] = [
         ("30m", 30),
@@ -57,6 +60,38 @@ struct FocusTaskEditorSheet: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 18) {
+                        // 0. TASK MODE: WORK SESSION vs REGULAR
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("TASK MODE").eyebrowStyle()
+
+                            HStack(spacing: 4) {
+                                taskModeButton(
+                                    title: "Work Session",
+                                    icon: "bolt.fill",
+                                    active: isWorkSession,
+                                    tint: DailyOSTheme.skyGlow
+                                ) {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(ProMotionSpring.glide) { isWorkSession = true }
+                                }
+                                taskModeButton(
+                                    title: "Regular",
+                                    icon: "calendar",
+                                    active: !isWorkSession,
+                                    tint: DailyOSTheme.indigoGlow
+                                ) {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(ProMotionSpring.glide) { isWorkSession = false }
+                                }
+                            }
+                            .padding(4)
+                            .background(DailyOSTheme.inputSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(isWorkSession ? DailyOSTheme.skyGlow.opacity(0.45) : DailyOSTheme.hairline, lineWidth: 1)
+                            )
+                        }
+
                         // 1. TITLE
                         VStack(alignment: .leading, spacing: 8) {
                             Text("TITLE").eyebrowStyle()
@@ -352,6 +387,38 @@ struct FocusTaskEditorSheet: View {
         .onAppear(perform: loadInitial)
     }
 
+    private func taskModeButton(
+        title: String,
+        icon: String,
+        active: Bool,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            ZStack {
+                if active {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(tint.opacity(0.20))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(tint.opacity(0.55), lineWidth: 1)
+                        )
+                        .matchedGeometryEffect(id: "taskModePill", in: taskModeNS)
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(.system(size: 12, weight: .bold))
+                    Text(title)
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                }
+                .foregroundStyle(active ? tint : DailyOSTheme.eyebrow)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
     private func scheduleModeButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             ZStack {
@@ -393,13 +460,15 @@ struct FocusTaskEditorSheet: View {
                 startTime = defaultRoundedStartTime(for: selectedDate)
             }
             durationMinutes = task.durationMinutes
+            isWorkSession = task.isWorkSession
             requiresPhotoProof = task.requiresPhotoProof
             syncToGoogleCalendar = task.syncToGoogleCalendar
         } else {
             selectedDate = initialDate
             hasSpecificTime = true
-            startTime = defaultRoundedStartTime(for: initialDate)
+            startTime = initialStartTime ?? defaultRoundedStartTime(for: initialDate)
             durationMinutes = 60
+            isWorkSession = false
             requiresPhotoProof = false
             syncToGoogleCalendar = GoogleCalendarService.isAutoSyncEnabled
         }
@@ -453,6 +522,7 @@ struct FocusTaskEditorSheet: View {
             task.dayKey = key
             task.startTime = resolvedStart
             task.durationMinutes = durationMinutes
+            task.isWorkSession = isWorkSession
             task.requiresPhotoProof = requiresPhotoProof
             task.syncToGoogleCalendar = syncToGoogleCalendar
             savedTask = task
@@ -465,6 +535,7 @@ struct FocusTaskEditorSheet: View {
                 startTime: resolvedStart,
                 durationMinutes: durationMinutes,
                 requiresPhotoProof: requiresPhotoProof,
+                isWorkSession: isWorkSession,
                 syncToGoogleCalendar: syncToGoogleCalendar
             )
             modelContext.insert(newTask)
@@ -491,7 +562,14 @@ struct FocusTaskEditorSheet: View {
             Task { await GoogleCalendarService.pushTask(savedTask) }
         }
 
+        // Immediately re-arm notifications (even short-notice tasks!) and reload Lock Screen widget timelines
+        let allToday = SharedModelContainer.shared.fetchFocusTasks(dayKey: HabitItem.dateKey())
+        FocusNudgeScheduler.shared.rescheduleUpcomingNudges(
+            tasks: allToday,
+            calendarBlocks: FocusAccountabilityManager.shared.upcomingBlocks
+        )
         FocusAutoSessionEngine.shared.evaluateAutoStartSchedule()
+        WidgetSyncCoordinator.syncSnapshotFromStore()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 }

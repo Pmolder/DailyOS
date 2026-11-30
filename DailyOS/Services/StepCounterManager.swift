@@ -20,22 +20,32 @@ final class StepCounterManager: ObservableObject {
 
     init() {}
 
+    private static var permissionRequestPedometer: CMPedometer?
+
     static var authorizationStatusText: String {
         switch CMPedometer.authorizationStatus() {
-        case .authorized: return "Authorized"
-        case .denied: return "Denied"
-        case .restricted: return "Restricted"
-        case .notDetermined: return "Not Requested"
-        @unknown default: return "Unknown"
+        case .authorized: return "Granted"
+        case .denied, .restricted: return "Denied"
+        case .notDetermined: return "Pending"
+        @unknown default: return "Pending"
         }
     }
 
     /// Prompts CoreMotion authorization lazily only when explicitly requested by user action.
-    static func requestMotionPermission() {
-        guard CMPedometer.isStepCountingAvailable() else { return }
-        let tempPedometer = CMPedometer()
+    static func requestMotionPermission(completion: (() -> Void)? = nil) {
+        guard CMPedometer.isStepCountingAvailable() else {
+            completion?()
+            return
+        }
+        let pedometer = CMPedometer()
+        permissionRequestPedometer = pedometer
         let now = Date()
-        tempPedometer.queryPedometerData(from: now.addingTimeInterval(-60), to: now) { _, _ in }
+        pedometer.queryPedometerData(from: now.addingTimeInterval(-60), to: now) { _, _ in
+            Task { @MainActor in
+                permissionRequestPedometer = nil
+                completion?()
+            }
+        }
     }
 
     func startTracking() {

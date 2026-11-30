@@ -142,6 +142,8 @@ jobs:
               "NIGHT SPOTLIGHT",
               "TODAY'S OVERVIEW",
               "All scheduled blocks complete",
+              "Set as Work Session",
+              "Why are you finishing early?",
           ]
           forbidden = [
               "AI Camera Pushups",
@@ -150,6 +152,7 @@ jobs:
               "Your task has started",
               "TRIPLE-CLICK SIDE BUTTON BEFORE SLEEP",
               "Bedtime Lock-In Reminder",
+              "phone in another room",
           ]
 
           for item in required:

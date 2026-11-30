@@ -110,20 +110,43 @@ struct HabitAnalyticsSheetView: View {
                             }
                             Spacer()
 
-                            // Quiet Weekly Recap Entry Pill
+                            // Quiet Weekly Recap Entry Pill (Unlocked Sundays Only)
+                            let isSundayRecapUnlocked = Calendar.current.component(.weekday, from: Date()) == 1
                             Button {
+                                guard isSundayRecapUnlocked else { return }
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 showingWeeklyRecap = true
                             } label: {
-                                Label("Weekly Recap", systemImage: "sparkles")
-                                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                                    .foregroundStyle(DailyOSTheme.indigoGlow)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 7)
-                                    .background(DailyOSTheme.indigoGlow.opacity(0.14), in: Capsule())
-                                    .overlay(Capsule().stroke(DailyOSTheme.indigoGlow.opacity(0.32), lineWidth: 1))
+                                HStack(spacing: 5) {
+                                    Image(systemName: isSundayRecapUnlocked ? "sparkles" : "lock.fill")
+                                        .font(.system(size: 11, weight: .bold))
+                                    Text("Weekly Recap")
+                                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                                    if !isSundayRecapUnlocked {
+                                        Text("Sunday")
+                                            .font(.system(size: 9, weight: .heavy, design: .rounded))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(Color.white.opacity(0.08), in: Capsule())
+                                    }
+                                }
+                                .foregroundStyle(isSundayRecapUnlocked ? DailyOSTheme.indigoGlow : DailyOSTheme.eyebrow)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7)
+                                .background(
+                                    (isSundayRecapUnlocked ? DailyOSTheme.indigoGlow : Color.white).opacity(isSundayRecapUnlocked ? 0.14 : 0.05),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().stroke(
+                                        (isSundayRecapUnlocked ? DailyOSTheme.indigoGlow : Color.white).opacity(isSundayRecapUnlocked ? 0.32 : 0.12),
+                                        lineWidth: 1
+                                    )
+                                )
                             }
                             .buttonStyle(MidnightPressStyle())
+                            .disabled(!isSundayRecapUnlocked)
+                            .opacity(isSundayRecapUnlocked ? 1.0 : 0.55)
                         }
                         .padding(14)
                         .ambientCard(accent: accent, cornerRadius: 18, washOpacity: 0.06)

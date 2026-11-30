@@ -1,9 +1,9 @@
 import Foundation
 import ActivityKit
 
-/// Safe ActivityKit lifecycle manager for the Deep Work Lock Screen Live Activity.
-/// Uses native `startDate...endDate` + `pausedAt` so iOS ticks the Lock Screen clock and circular gauge
-/// live in real time even while the app is suspended in the background.
+/// Safe ActivityKit lifecycle manager strictly for Work Session Lock Screen Live Activities.
+/// Keeps the wall-clock `startDate...endDate` countdown and single circular progress ring
+/// ticking live even when active work logging is paused, while showing exact `workedMinutes` & `nextTaskSummary`.
 @MainActor
 final class FocusLiveActivityManager {
     static let shared = FocusLiveActivityManager()
@@ -14,45 +14,45 @@ final class FocusLiveActivityManager {
 
     func start(
         taskTitle: String,
-        focusCue: String,
         accentHex: String = "#60A5FA",
-        timeWindowLabel: String = "FOCUS SESSION",
-        durationSeconds: Int,
-        elapsedSeconds: Int = 0,
-        isPaused: Bool = false
+        timeWindowLabel: String = "WORK SESSION",
+        startDate: Date,
+        endDate: Date,
+        isPaused: Bool,
+        workedMinutes: Int,
+        nextTaskSummary: String?
     ) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
         endAll()
 
         let now = Date()
-        let safeTotal = max(60, durationSeconds)
-        let safeElapsed = max(0, min(safeTotal, elapsedSeconds))
-        let start = now.addingTimeInterval(TimeInterval(-safeElapsed))
-        let end = start.addingTimeInterval(TimeInterval(safeTotal))
-        let rem = max(0, safeTotal - safeElapsed)
-        let totalMins = max(1, Int(round(Double(safeTotal) / 60.0)))
+        let safeEnd = max(endDate, startDate.addingTimeInterval(60))
+        let totalSecs = max(60, Int(ceil(safeEnd.timeIntervalSince(startDate))))
+        let rem = max(0, Int(ceil(safeEnd.timeIntervalSince(now))))
+        let totalMins = max(1, Int(round(Double(totalSecs) / 60.0)))
 
-        let cleanTitle = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Deep Work" : taskTitle
-        let cleanWindow = timeWindowLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "FOCUS SESSION" : timeWindowLabel
+        let cleanTitle = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Work Session" : taskTitle
+        let cleanWindow = timeWindowLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "WORK SESSION" : timeWindowLabel
 
         let attributes = FocusActivityAttributes(
             taskTitle: cleanTitle,
-            focusCue: focusCue.trimmingCharacters(in: .whitespacesAndNewlines),
             accentHex: accentHex,
             timeWindowLabel: cleanWindow
         )
         let state = FocusActivityAttributes.ContentState(
-            startDate: start,
-            endDate: end,
+            startDate: startDate,
+            endDate: safeEnd,
             isPaused: isPaused,
             remainingSecondsWhenPaused: rem,
             totalDurationMinutes: totalMins,
-            pausedAt: isPaused ? now : nil
+            pausedAt: nil,
+            workedMinutes: max(0, workedMinutes),
+            nextTaskSummary: nextTaskSummary
         )
 
         do {
-            let content = ActivityContent(state: state, staleDate: end)
+            let content = ActivityContent(state: state, staleDate: safeEnd)
             currentActivity = try Activity.request(
                 attributes: attributes,
                 content: content,
@@ -64,30 +64,32 @@ final class FocusLiveActivityManager {
     }
 
     func update(
+        startDate: Date,
+        endDate: Date,
         isPaused: Bool,
-        remainingSeconds: Int,
-        totalDurationSeconds: Int
+        workedMinutes: Int,
+        nextTaskSummary: String?
     ) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         guard let activity = currentActivity ?? Activity<FocusActivityAttributes>.activities.first else { return }
 
         let now = Date()
-        let safeTotal = max(60, totalDurationSeconds)
-        let clampedRem = max(0, min(safeTotal, remainingSeconds))
-        let elapsed = max(0, safeTotal - clampedRem)
-        let reconstructedStart = now.addingTimeInterval(TimeInterval(-elapsed))
-        let newEnd = now.addingTimeInterval(TimeInterval(clampedRem))
-        let totalMins = max(1, Int(round(Double(safeTotal) / 60.0)))
+        let safeEnd = max(endDate, startDate.addingTimeInterval(60))
+        let totalSecs = max(60, Int(ceil(safeEnd.timeIntervalSince(startDate))))
+        let rem = max(0, Int(ceil(safeEnd.timeIntervalSince(now))))
+        let totalMins = max(1, Int(round(Double(totalSecs) / 60.0)))
 
         let state = FocusActivityAttributes.ContentState(
-            startDate: reconstructedStart,
-            endDate: newEnd,
+            startDate: startDate,
+            endDate: safeEnd,
             isPaused: isPaused,
-            remainingSecondsWhenPaused: clampedRem,
+            remainingSecondsWhenPaused: rem,
             totalDurationMinutes: totalMins,
-            pausedAt: isPaused ? now : nil
+            pausedAt: nil,
+            workedMinutes: max(0, workedMinutes),
+            nextTaskSummary: nextTaskSummary
         )
-        let content = ActivityContent(state: state, staleDate: newEnd)
+        let content = ActivityContent(state: state, staleDate: safeEnd)
 
         Task {
             await activity.update(content)
@@ -97,14 +99,16 @@ final class FocusLiveActivityManager {
     func endStaleActivitiesIfNeeded() {
         let now = Date()
         for activity in Activity<FocusActivityAttributes>.activities {
-            if !activity.content.state.isPaused && activity.content.state.endDate <= now {
+            if activity.content.state.endDate <= now {
                 let finalState = FocusActivityAttributes.ContentState(
                     startDate: activity.content.state.startDate,
                     endDate: now,
                     isPaused: false,
                     remainingSecondsWhenPaused: 0,
                     totalDurationMinutes: activity.content.state.totalDurationMinutes,
-                    pausedAt: nil
+                    pausedAt: nil,
+                    workedMinutes: activity.content.state.workedMinutes,
+                    nextTaskSummary: activity.content.state.nextTaskSummary
                 )
                 let finalContent = ActivityContent(state: finalState, staleDate: nil)
                 Task {
@@ -125,7 +129,9 @@ final class FocusLiveActivityManager {
             isPaused: false,
             remainingSecondsWhenPaused: 0,
             totalDurationMinutes: 1,
-            pausedAt: nil
+            pausedAt: nil,
+            workedMinutes: 0,
+            nextTaskSummary: nil
         )
         let finalContent = ActivityContent(state: finalState, staleDate: nil)
 

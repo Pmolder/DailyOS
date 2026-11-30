@@ -40,6 +40,11 @@ struct AlarmRingingView: View {
     @State private var currentTimeString: String = ""
     @State private var pulseGlow: Bool = false
 
+    // Minimalistic Silent "Good morning" Completion Animation
+    @State private var goodMorningRevealed: Bool = false
+    @State private var goodMorningDismissing: Bool = false
+    @State private var didTriggerGoodMorningDismiss: Bool = false
+
     // Stage-1 Timers & Stateful Resume-Volume Penalty
     @State private var hasCompletedFirstSquat: Bool = false
     @State private var challengeStartDate: Date?
@@ -402,99 +407,67 @@ struct AlarmRingingView: View {
         }
     }
 
-    // MARK: - Stage 3: WAKE COMPLETE Summary Card
+    // MARK: - Silent Minimalistic "Good morning" Completion Screen
 
     private var wakeCompleteSummaryView: some View {
         ZStack {
-            SolarTheme.obsidian.ignoresSafeArea()
+            DailyOSTheme.canvas.ignoresSafeArea()
 
-            VStack(spacing: 24) {
-                Spacer()
+            // Soft warm-gold ambient sunrise glow behind the greeting
+            RadialGradient(
+                colors: [
+                    Color(hex: "#F5B971").opacity(goodMorningRevealed ? 0.20 : 0.0),
+                    Color(hex: "#F59E0B").opacity(goodMorningRevealed ? 0.08 : 0.0),
+                    Color.clear
+                ],
+                center: .center,
+                startRadius: 16,
+                endRadius: goodMorningRevealed ? 280 : 120
+            )
+            .ignoresSafeArea()
+            .scaleEffect(goodMorningRevealed ? 1.06 : 0.82)
+            .opacity(goodMorningDismissing ? 0.0 : 1.0)
 
-                ZStack {
-                    Circle()
-                        .fill(SolarTheme.sunriseGradient)
-                        .frame(width: 112, height: 112)
-                        .shadow(color: SolarTheme.solarCore.opacity(0.5), radius: 22)
-                    Image(systemName: "sun.max.fill")
-                        .font(.system(size: 52, weight: .black))
-                        .foregroundStyle(SolarTheme.obsidian)
-                }
+            Text("Good morning")
+                .font(.system(size: 36, weight: .semibold, design: .rounded))
+                .tracking(goodMorningRevealed ? 0.6 : 2.4)
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [Color.white, Color(hex: "#FDE7C5")],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .scaleEffect(goodMorningRevealed ? 1.0 : 0.92)
+                .opacity(goodMorningDismissing ? 0.0 : (goodMorningRevealed ? 1.0 : 0.0))
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            triggerSmoothGoodMorningDismiss()
+        }
+        .onAppear {
+            goodMorningRevealed = false
+            goodMorningDismissing = false
+            didTriggerGoodMorningDismiss = false
 
-                VStack(spacing: 6) {
-                    Text("WAKE COMPLETE")
-                        .font(.system(size: 34, weight: .black, design: .rounded))
-                        .foregroundStyle(.white)
-                    Text("All alarms stopped • Brightness restored")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-
-                // Completed Stage Summary Card
-                VStack(spacing: 14) {
-                    HStack(spacing: 12) {
-                        Image(systemName: resolvedPhysicalMission.iconName)
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(SolarTheme.solarBright)
-                            .frame(width: 34)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("STAGE 1 • PHYSICAL")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.secondary)
-                            Text(physicalCompletionSummary)
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(.white)
-                        }
-                        Spacer()
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                    }
-
-                    if !brainCompletionSummary.isEmpty {
-                        Divider()
-                        HStack(spacing: 12) {
-                            Image(systemName: resolvedBrainGame?.iconName ?? "brain.head.profile")
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(SolarTheme.solarGold)
-                                .frame(width: 34)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("STAGE 2 • COGNITIVE")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.secondary)
-                                Text(brainCompletionSummary)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.white)
-                            }
-                            Spacer()
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                        }
-                    }
-                }
-                .padding(18)
-                .solarCard(cornerRadius: 18)
-                .padding(.horizontal, 4)
-
-                Spacer()
-
-                // Pitch-Black "START MY DAY" Button with Solar Border
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    onDismissAlarm()
-                } label: {
-                    Text("START MY DAY")
-                        .font(.title3.weight(.black))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 20)
-                        .background(SolarTheme.obsidian, in: Capsule())
-                        .overlay(Capsule().stroke(SolarTheme.solarBright, lineWidth: 2.5))
-                        .shadow(color: SolarTheme.solarCore.opacity(0.35), radius: 14)
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 16)
+            withAnimation(.easeOut(duration: 1.4)) {
+                goodMorningRevealed = true
             }
-            .padding(.horizontal, 22)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.15) {
+                triggerSmoothGoodMorningDismiss()
+            }
+        }
+    }
+
+    private func triggerSmoothGoodMorningDismiss() {
+        guard !didTriggerGoodMorningDismiss else { return }
+        didTriggerGoodMorningDismiss = true
+        withAnimation(.easeInOut(duration: 0.45)) {
+            goodMorningDismissing = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.46) {
+            onDismissAlarm()
         }
     }
 

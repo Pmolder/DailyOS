@@ -159,9 +159,11 @@ struct ContentView: View {
                 alarmEngine.refreshGuidedAccessStatus()
                 alarmEngine.syncWithAlarms()
                 focusManager.handleAppReopenCheck()
+                sessionEngine.handleAppBecameActive()
                 Task {
                     await focusManager.syncAllSources()
                     sessionEngine.evaluateAutoStartSchedule()
+                    WidgetSyncCoordinator.syncSnapshotFromStore()
                     await DailyNotificationManager.shared.refreshScheduledNotifications()
                 }
             } else if newPhase == .background || newPhase == .inactive {

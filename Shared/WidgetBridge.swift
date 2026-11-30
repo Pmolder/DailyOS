@@ -34,6 +34,15 @@ struct WidgetHabitItem: Codable, Identifiable, Hashable {
     }
 }
 
+struct WidgetScheduleBlock: Codable, Identifiable, Hashable {
+    var id: String
+    var title: String
+    var startDate: Date
+    var endDate: Date
+    var isWorkSession: Bool
+    var isCompleted: Bool
+}
+
 struct WidgetSnapshot: Codable {
     var updatedAt: Date
     var todayKey: String
@@ -48,6 +57,7 @@ struct WidgetSnapshot: Codable {
     var todoPercent: Int
     var todoDone: Int
     var todoTotal: Int
+    var todayScheduleBlocks: [WidgetScheduleBlock]
 
     init(
         updatedAt: Date,
@@ -62,7 +72,8 @@ struct WidgetSnapshot: Codable {
         habitsTotal: Int? = nil,
         todoPercent: Int = 0,
         todoDone: Int = 0,
-        todoTotal: Int = 0
+        todoTotal: Int = 0,
+        todayScheduleBlocks: [WidgetScheduleBlock] = []
     ) {
         self.updatedAt = updatedAt
         self.todayKey = todayKey
@@ -77,11 +88,12 @@ struct WidgetSnapshot: Codable {
         self.todoPercent = todoPercent
         self.todoDone = todoDone
         self.todoTotal = todoTotal
+        self.todayScheduleBlocks = todayScheduleBlocks
     }
 
     enum CodingKeys: String, CodingKey {
         case updatedAt, todayKey, todayScore, scoreHeadline, globalStreak, streakFreezes, habits
-        case habitsPercent, habitsDone, habitsTotal, todoPercent, todoDone, todoTotal
+        case habitsPercent, habitsDone, habitsTotal, todoPercent, todoDone, todoTotal, todayScheduleBlocks
     }
 
     init(from decoder: Decoder) throws {
@@ -99,6 +111,7 @@ struct WidgetSnapshot: Codable {
         todoPercent = try c.decodeIfPresent(Int.self, forKey: .todoPercent) ?? 0
         todoDone = try c.decodeIfPresent(Int.self, forKey: .todoDone) ?? 0
         todoTotal = try c.decodeIfPresent(Int.self, forKey: .todoTotal) ?? 0
+        todayScheduleBlocks = try c.decodeIfPresent([WidgetScheduleBlock].self, forKey: .todayScheduleBlocks) ?? []
     }
 
     static func empty(todayKey: String = WidgetBridge.todayDateKey()) -> WidgetSnapshot {
