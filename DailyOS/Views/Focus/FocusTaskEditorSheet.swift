@@ -245,13 +245,11 @@ struct FocusTaskEditorSheet: View {
                                                 in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                                             )
                                         VStack(alignment: .leading, spacing: 1) {
-                                            Text("Require Photo Proof")
+                                            Text("Photo Proof")
                                                 .font(.system(size: 14, weight: .semibold, design: .rounded))
                                                 .foregroundStyle(Color.white)
                                             let interval = PhotoProofSettings.photoIntervalMinutes
-                                            Text(durationMinutes >= interval
-                                                 ? "Start photo + every \(interval)m check-in"
-                                                 : "Start photo + 1 hidden random mid-task check")
+                                            Text(durationMinutes >= interval ? "Every \(interval)m" : "Random check-in")
                                                 .font(.system(size: 11, weight: .medium, design: .rounded))
                                                 .foregroundStyle(DailyOSTheme.eyebrow)
                                         }
@@ -272,14 +270,9 @@ struct FocusTaskEditorSheet: View {
                                                     (syncToGoogleCalendar ? DailyOSTheme.indigoGlow : DailyOSTheme.eyebrow).opacity(0.14),
                                                     in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                                                 )
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text("Sync to Google Calendar")
-                                                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                                    .foregroundStyle(Color.white)
-                                                Text("Mirrors changes & reschedules automatically")
-                                                    .font(.system(size: 11, weight: .medium, design: .rounded))
-                                                    .foregroundStyle(DailyOSTheme.eyebrow)
-                                            }
+                                            Text("Sync to Google Calendar")
+                                                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                                .foregroundStyle(Color.white)
                                         }
                                     }
                                     .tint(DailyOSTheme.indigoGlow)

@@ -93,7 +93,7 @@ final class FocusPiPManager: NSObject, ObservableObject {
     @Published private(set) var isPiPArmed: Bool = false
     @Published private(set) var isPiPActive: Bool = false
 
-    private let frameSize = CGSize(width: 720, height: 192)
+    private let frameSize = CGSize(width: 640, height: 144)
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
     private var silentMixPlayer: AVAudioPlayer?
@@ -344,8 +344,8 @@ final class FocusPiPManager: NSObject, ObservableObject {
         ctx.setFillColor(UIColor(red: 9.0 / 255.0, green: 9.0 / 255.0, blue: 13.0 / 255.0, alpha: 1.0).cgColor)
         ctx.fill(rect)
 
-        // Subtle inner hairline border (rgba(255,255,255,0.10))
-        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.10).cgColor)
+        // Subtle inner hairline border (rgba(255,255,255,0.09))
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.09).cgColor)
         ctx.setLineWidth(2.0)
         ctx.stroke(rect.insetBy(dx: 1.0, dy: 1.0))
 
@@ -354,61 +354,56 @@ final class FocusPiPManager: NSObject, ObservableObject {
             ? UIColor(red: 52.0 / 255.0, green: 211.0 / 255.0, blue: 153.0 / 255.0, alpha: 1.0)
             : UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 0.78)
 
-        let iconCenter = CGPoint(x: 84, y: height * 0.48)
-        let clockRadius: CGFloat = 38
+        let iconCenter = CGPoint(x: 68, y: height * 0.48)
+        let clockRadius: CGFloat = 27
 
-        // Soft glow behind timer icon
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         if let glow = CGGradient(
             colorsSpace: colorSpace,
-            colors: [iconColor.withAlphaComponent(0.32).cgColor, iconColor.withAlphaComponent(0.0).cgColor] as CFArray,
+            colors: [iconColor.withAlphaComponent(0.30).cgColor, iconColor.withAlphaComponent(0.0).cgColor] as CFArray,
             locations: [0.0, 1.0]
         ) {
             ctx.drawRadialGradient(
                 glow,
                 startCenter: iconCenter,
-                startRadius: 6,
+                startRadius: 4,
                 endCenter: iconCenter,
-                endRadius: 72,
+                endRadius: 54,
                 options: []
             )
         }
 
         ctx.saveGState()
         ctx.setStrokeColor(iconColor.cgColor)
-        ctx.setLineWidth(7.0)
+        ctx.setLineWidth(5.5)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
 
-        // Clock body circle
         ctx.strokeEllipse(in: CGRect(
             x: iconCenter.x - clockRadius,
             y: iconCenter.y - clockRadius,
             width: clockRadius * 2,
             height: clockRadius * 2
         ))
-        // Top stopwatch crown
-        ctx.move(to: CGPoint(x: iconCenter.x - 14, y: iconCenter.y - clockRadius - 12))
-        ctx.addLine(to: CGPoint(x: iconCenter.x + 14, y: iconCenter.y - clockRadius - 12))
+        ctx.move(to: CGPoint(x: iconCenter.x - 10, y: iconCenter.y - clockRadius - 9))
+        ctx.addLine(to: CGPoint(x: iconCenter.x + 10, y: iconCenter.y - clockRadius - 9))
         ctx.strokePath()
-        ctx.move(to: CGPoint(x: iconCenter.x, y: iconCenter.y - clockRadius - 12))
+        ctx.move(to: CGPoint(x: iconCenter.x, y: iconCenter.y - clockRadius - 9))
         ctx.addLine(to: CGPoint(x: iconCenter.x, y: iconCenter.y - clockRadius))
         ctx.strokePath()
 
         if snapshot.isActiveDeepWork {
-            // Crisp timer hands (pointing 12 & 2 o'clock)
             ctx.move(to: iconCenter)
-            ctx.addLine(to: CGPoint(x: iconCenter.x, y: iconCenter.y - 20))
+            ctx.addLine(to: CGPoint(x: iconCenter.x, y: iconCenter.y - 14))
             ctx.strokePath()
             ctx.move(to: iconCenter)
-            ctx.addLine(to: CGPoint(x: iconCenter.x + 15, y: iconCenter.y - 8))
+            ctx.addLine(to: CGPoint(x: iconCenter.x + 11, y: iconCenter.y - 5))
             ctx.strokePath()
         } else {
-            // Subtle pause bars inside circle when paused
-            ctx.move(to: CGPoint(x: iconCenter.x - 10, y: iconCenter.y - 14))
-            ctx.addLine(to: CGPoint(x: iconCenter.x - 10, y: iconCenter.y + 14))
-            ctx.move(to: CGPoint(x: iconCenter.x + 10, y: iconCenter.y - 14))
-            ctx.addLine(to: CGPoint(x: iconCenter.x + 10, y: iconCenter.y + 14))
+            ctx.move(to: CGPoint(x: iconCenter.x - 7, y: iconCenter.y - 10))
+            ctx.addLine(to: CGPoint(x: iconCenter.x - 7, y: iconCenter.y + 10))
+            ctx.move(to: CGPoint(x: iconCenter.x + 7, y: iconCenter.y - 10))
+            ctx.addLine(to: CGPoint(x: iconCenter.x + 7, y: iconCenter.y + 10))
             ctx.strokePath()
         }
         ctx.restoreGState()
@@ -418,30 +413,27 @@ final class FocusPiPManager: NSObject, ObservableObject {
         defer { UIGraphicsPopContext() }
 
         if let nextMins = snapshot.fixedIntervalMinutesUntilNextPhoto {
-            let subtleTint = UIColor.white.withAlphaComponent(0.55)
-            // Crisp minimal camera glyph at x = 200
+            let subtleTint = UIColor.white.withAlphaComponent(0.52)
             ctx.saveGState()
             ctx.setStrokeColor(subtleTint.cgColor)
-            ctx.setLineWidth(4.5)
+            ctx.setLineWidth(3.5)
             ctx.setLineJoin(.round)
-            let camBody = CGRect(x: 194, y: height * 0.48 - 17, width: 46, height: 34)
-            let camPath = UIBezierPath(roundedRect: camBody, cornerRadius: 7)
-            ctx.addPath(camPath.cgPath)
+            let camBody = CGRect(x: 154, y: height * 0.48 - 13, width: 34, height: 26)
+            ctx.addPath(UIBezierPath(roundedRect: camBody, cornerRadius: 6).cgPath)
             ctx.strokePath()
-            // Lens circle
-            ctx.strokeEllipse(in: CGRect(x: camBody.midX - 9, y: camBody.midY - 9, width: 18, height: 18))
+            ctx.strokeEllipse(in: CGRect(x: camBody.midX - 6.5, y: camBody.midY - 6.5, width: 13, height: 13))
             ctx.restoreGState()
 
             let camNumAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 38, weight: .bold),
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 30, weight: .bold),
                 .foregroundColor: subtleTint
             ]
-            "\(max(1, nextMins))".draw(in: CGRect(x: 252, y: height * 0.48 - 24, width: 88, height: 48), withAttributes: camNumAttr)
+            "\(max(1, nextMins))".draw(in: CGRect(x: 198, y: height * 0.48 - 19, width: 72, height: 38), withAttributes: camNumAttr)
         }
 
-        // 4. Right: Pure Bold White Monospaced Numbers ONLY (`0 / 45`, `2 / 180`, `35 / 45`) — ZERO words!
+        // 4. Right: Pure Bold White Monospaced Numbers ONLY (`12 / 45`) — ZERO words!
         let numbersText = "\(max(0, snapshot.elapsedMinutes)) / \(max(1, snapshot.totalMinutes))"
-        let numFontSize: CGFloat = numbersText.count >= 8 ? 64 : 74
+        let numFontSize: CGFloat = numbersText.count >= 8 ? 50 : 58
         let numStyle = NSMutableParagraphStyle()
         numStyle.alignment = .right
         numStyle.lineBreakMode = .byClipping
@@ -450,25 +442,25 @@ final class FocusPiPManager: NSObject, ObservableObject {
             .foregroundColor: UIColor.white,
             .paragraphStyle: numStyle
         ]
-        numbersText.draw(in: CGRect(x: 320, y: (height - numFontSize - 16) * 0.5, width: width - 356, height: numFontSize + 18), withAttributes: numAttr)
+        numbersText.draw(in: CGRect(x: 260, y: (height - numFontSize - 14) * 0.5, width: width - 294, height: numFontSize + 14), withAttributes: numAttr)
 
-        // 5. Bottom Edge: Clean 6px Progress Bar Filling Proportionally (0% -> 100%)
-        let barHeight: CGFloat = 6.0
-        let barY = height - barHeight - 8.0
-        let barX: CGFloat = 24.0
-        let barMaxW = width - 48.0
+        // 5. Bottom Edge: Clean 4px Subtle Progress Hairline (0% -> 100%)
+        let barHeight: CGFloat = 4.0
+        let barY = height - barHeight - 7.0
+        let barX: CGFloat = 22.0
+        let barMaxW = width - 44.0
         let trackRect = CGRect(x: barX, y: barY, width: barMaxW, height: barHeight)
-        ctx.addPath(UIBezierPath(roundedRect: trackRect, cornerRadius: 3).cgPath)
-        ctx.setFillColor(UIColor.white.withAlphaComponent(0.12).cgColor)
+        ctx.addPath(UIBezierPath(roundedRect: trackRect, cornerRadius: 2).cgPath)
+        ctx.setFillColor(UIColor.white.withAlphaComponent(0.11).cgColor)
         ctx.fillPath()
 
         let clampedProgress = max(0.0, min(1.0, snapshot.progressFraction))
-        let fillW = max(10.0, barMaxW * CGFloat(clampedProgress))
+        let fillW = max(8.0, barMaxW * CGFloat(clampedProgress))
         let fillRect = CGRect(x: barX, y: barY, width: fillW, height: barHeight)
         let barTint = snapshot.isActiveDeepWork
             ? UIColor(red: 52.0 / 255.0, green: 211.0 / 255.0, blue: 153.0 / 255.0, alpha: 1.0)
             : UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 0.90)
-        ctx.addPath(UIBezierPath(roundedRect: fillRect, cornerRadius: 3).cgPath)
+        ctx.addPath(UIBezierPath(roundedRect: fillRect, cornerRadius: 2).cgPath)
         ctx.setFillColor(barTint.cgColor)
         ctx.fillPath()
     }
@@ -485,60 +477,51 @@ final class FocusPiPManager: NSObject, ObservableObject {
         ctx.setFillColor(UIColor(red: redVal, green: greenVal, blue: blueVal, alpha: 1.0).cgColor)
         ctx.fill(rect)
 
-        // Subtle bright white edge highlight
-        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.28).cgColor)
-        ctx.setLineWidth(3.0)
-        ctx.stroke(rect.insetBy(dx: 1.5, dy: 1.5))
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.26).cgColor)
+        ctx.setLineWidth(2.5)
+        ctx.stroke(rect.insetBy(dx: 1.25, dy: 1.25))
 
         // 2. Left/Center: Animated Pure WHITE Ringing Bell (-18° <-> +18° at 6 fps) + Sound Wave Arcs
-        let bellCenter = CGPoint(x: 210, y: height * 0.5)
+        let bellCenter = CGPoint(x: 174, y: height * 0.5)
         let angleDeg = sin(Double(tick) * 1.45) * 18.0
         let angleRad = CGFloat(angleDeg * Double.pi / 180.0)
 
-        // Animated Sound Wave Arcs pulsing on both sides of the bell
         let arcAlpha = CGFloat(0.45 + 0.55 * abs(sin(Double(tick) * 1.45)))
         ctx.saveGState()
         ctx.setStrokeColor(UIColor.white.withAlphaComponent(arcAlpha).cgColor)
-        ctx.setLineWidth(6.5)
+        ctx.setLineWidth(5.0)
         ctx.setLineCap(.round)
 
-        // Left sound wave arcs
-        ctx.addArc(center: CGPoint(x: bellCenter.x - 16, y: bellCenter.y - 6), radius: 58, startAngle: CGFloat(145 * Double.pi / 180), endAngle: CGFloat(215 * Double.pi / 180), clockwise: false)
+        ctx.addArc(center: CGPoint(x: bellCenter.x - 12, y: bellCenter.y - 4), radius: 44, startAngle: CGFloat(145 * Double.pi / 180), endAngle: CGFloat(215 * Double.pi / 180), clockwise: false)
         ctx.strokePath()
-        ctx.addArc(center: CGPoint(x: bellCenter.x - 18, y: bellCenter.y - 6), radius: 78, startAngle: CGFloat(152 * Double.pi / 180), endAngle: CGFloat(208 * Double.pi / 180), clockwise: false)
+        ctx.addArc(center: CGPoint(x: bellCenter.x - 14, y: bellCenter.y - 4), radius: 58, startAngle: CGFloat(152 * Double.pi / 180), endAngle: CGFloat(208 * Double.pi / 180), clockwise: false)
         ctx.strokePath()
 
-        // Right sound wave arcs
-        ctx.addArc(center: CGPoint(x: bellCenter.x + 16, y: bellCenter.y - 6), radius: 58, startAngle: CGFloat(-35 * Double.pi / 180), endAngle: CGFloat(35 * Double.pi / 180), clockwise: false)
+        ctx.addArc(center: CGPoint(x: bellCenter.x + 12, y: bellCenter.y - 4), radius: 44, startAngle: CGFloat(-35 * Double.pi / 180), endAngle: CGFloat(35 * Double.pi / 180), clockwise: false)
         ctx.strokePath()
-        ctx.addArc(center: CGPoint(x: bellCenter.x + 18, y: bellCenter.y - 6), radius: 78, startAngle: CGFloat(-28 * Double.pi / 180), endAngle: CGFloat(28 * Double.pi / 180), clockwise: false)
+        ctx.addArc(center: CGPoint(x: bellCenter.x + 14, y: bellCenter.y - 4), radius: 58, startAngle: CGFloat(-28 * Double.pi / 180), endAngle: CGFloat(28 * Double.pi / 180), clockwise: false)
         ctx.strokePath()
         ctx.restoreGState()
 
-        // Rotating Pure WHITE Bell Silhouette
         ctx.saveGState()
-        ctx.translateBy(x: bellCenter.x, y: bellCenter.y - 30)
+        ctx.translateBy(x: bellCenter.x, y: bellCenter.y - 22)
         ctx.rotate(by: angleRad)
         ctx.setFillColor(UIColor.white.cgColor)
 
         let bellPath = UIBezierPath()
-        // Bell crown knob
-        bellPath.append(UIBezierPath(ovalIn: CGRect(x: -9, y: -12, width: 18, height: 18)))
-        // Bell dome & flared skirt
+        bellPath.append(UIBezierPath(ovalIn: CGRect(x: -7, y: -9, width: 14, height: 14)))
         bellPath.move(to: CGPoint(x: 0, y: 0))
-        bellPath.addCurve(to: CGPoint(x: -36, y: 42), controlPoint1: CGPoint(x: -26, y: 2), controlPoint2: CGPoint(x: -34, y: 20))
-        bellPath.addLine(to: CGPoint(x: -46, y: 66))
-        bellPath.addQuadCurve(to: CGPoint(x: -40, y: 74), controlPoint: CGPoint(x: -48, y: 74))
-        bellPath.addLine(to: CGPoint(x: 40, y: 74))
-        bellPath.addQuadCurve(to: CGPoint(x: 46, y: 66), controlPoint: CGPoint(x: 48, y: 74))
-        bellPath.addLine(to: CGPoint(x: 36, y: 42))
-        bellPath.addCurve(to: CGPoint(x: 0, y: 0), controlPoint1: CGPoint(x: 34, y: 20), controlPoint2: CGPoint(x: 26, y: 2))
+        bellPath.addCurve(to: CGPoint(x: -27, y: 31), controlPoint1: CGPoint(x: -20, y: 2), controlPoint2: CGPoint(x: -26, y: 15))
+        bellPath.addLine(to: CGPoint(x: -35, y: 49))
+        bellPath.addQuadCurve(to: CGPoint(x: -30, y: 55), controlPoint: CGPoint(x: -36, y: 55))
+        bellPath.addLine(to: CGPoint(x: 30, y: 55))
+        bellPath.addQuadCurve(to: CGPoint(x: 35, y: 49), controlPoint: CGPoint(x: 36, y: 55))
+        bellPath.addLine(to: CGPoint(x: 27, y: 31))
+        bellPath.addCurve(to: CGPoint(x: 0, y: 0), controlPoint1: CGPoint(x: 26, y: 15), controlPoint2: CGPoint(x: 20, y: 2))
         bellPath.close()
         ctx.addPath(bellPath.cgPath)
         ctx.fillPath()
-
-        // Clapper ball at bottom
-        ctx.fillEllipse(in: CGRect(x: -12, y: 78, width: 24, height: 18))
+        ctx.fillEllipse(in: CGRect(x: -9, y: 58, width: 18, height: 14))
         ctx.restoreGState()
 
         // 3. Right: Large Bold Pure WHITE Countdown Number (`30` .. `0`) — ZERO Words!
@@ -549,11 +532,11 @@ final class FocusPiPManager: NSObject, ObservableObject {
         let countStyle = NSMutableParagraphStyle()
         countStyle.alignment = .right
         let countAttr: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedDigitSystemFont(ofSize: 108, weight: .black),
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 84, weight: .black),
             .foregroundColor: UIColor.white,
             .paragraphStyle: countStyle
         ]
-        countText.draw(in: CGRect(x: 380, y: (height - 122) * 0.5, width: width - 436, height: 126), withAttributes: countAttr)
+        countText.draw(in: CGRect(x: 310, y: (height - 96) * 0.5, width: width - 356, height: 100), withAttributes: countAttr)
     }
 
     // MARK: - CMSampleBuffer Creation with Immediate Display Attachment

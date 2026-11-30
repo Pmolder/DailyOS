@@ -211,7 +211,11 @@ final class PhotoProofScheduler: ObservableObject {
         let captureSeconds: Int
     }
 
-    @Published var activeCaptureRequest: ActivePhotoProofRequest? = nil
+    @Published var activeCaptureRequest: ActivePhotoProofRequest? = nil {
+        didSet {
+            AlarmSuppressionState.shared.setPhotoProofCaptureActive(activeCaptureRequest != nil)
+        }
+    }
     @Published var logRevision: Int = 0
 
     var hasActiveCheckIn: Bool {
@@ -468,8 +472,8 @@ final class PhotoProofScheduler: ObservableObject {
         let pre30Interval = fireDate.addingTimeInterval(-30).timeIntervalSince(now)
         if pre30Interval > 2.0 {
             let content = UNMutableNotificationContent()
-            content.title = "Photo proof in 30s"
-            content.body = "Get ready to snap a photo for \(taskTitle)."
+            content.title = "Photo check-in"
+            content.body = "\(taskTitle) • in 30s"
             content.sound = .default
             content.interruptionLevel = .timeSensitive
             content.threadIdentifier = "photo_proof_\(checkInID)"
@@ -484,8 +488,8 @@ final class PhotoProofScheduler: ObservableObject {
         let pre10Interval = fireDate.addingTimeInterval(-10).timeIntervalSince(now)
         if pre10Interval > 2.0 {
             let content = UNMutableNotificationContent()
-            content.title = "Photo proof in 10s"
-            content.body = "Prepare to post your photo for \(taskTitle)."
+            content.title = "Photo check-in"
+            content.body = "\(taskTitle) • in 10s"
             content.sound = .default
             content.interruptionLevel = .timeSensitive
             content.threadIdentifier = "photo_proof_\(checkInID)"
@@ -504,8 +508,8 @@ final class PhotoProofScheduler: ObservableObject {
             guard interval > 1.0, pulseDate < taskEnd else { continue }
 
             let content = UNMutableNotificationContent()
-            content.title = "Post picture now!"
-            content.body = "Capture your photo proof for \(taskTitle)."
+            content.title = "Photo check-in"
+            content.body = taskTitle
             content.sound = .default
             content.interruptionLevel = .timeSensitive
             content.threadIdentifier = "photo_proof_\(checkInID)"
@@ -666,7 +670,9 @@ final class PhotoProofScheduler: ObservableObject {
     }
 
     func markVerifiedAndDismiss(_ request: ActivePhotoProofRequest) {
+        AlarmAudioManager.shared.stopTaskEscalationRamp()
         cancelNotificationsForCheckIn(checkInID: request.id)
+        FocusNudgeScheduler.shared.cancelExtra2MinNotifications(for: request.taskID)
         PhotoProofLogStore.recordVerified(taskID: request.taskID)
         logRevision += 1
         handleInitialPhotoSubmitted(for: request)
@@ -674,9 +680,72 @@ final class PhotoProofScheduler: ObservableObject {
     }
 
     func markMissedAndDismiss(_ request: ActivePhotoProofRequest) {
+        AlarmAudioManager.shared.stopTaskEscalationRamp()
         cancelNotificationsForCheckIn(checkInID: request.id)
+        FocusNudgeScheduler.shared.cancelExtra2MinNotifications(for: request.taskID)
         PhotoProofLogStore.recordMissed(taskID: request.taskID)
         logRevision += 1
         activeCaptureRequest = nil
+    }
+
+    /// "Extra 2 min" Ready Buffer from Photo Proof Capture Sheet:
+    /// Immediately silences audio/haptics, closes the camera sheet for 2 full minutes,
+    /// and schedules an exact +2 minute return trigger (foreground auto-reopen + background/locked alert).
+    func triggerExtra2Min(for request: ActivePhotoProofRequest) {
+        AlarmAudioManager.shared.stopTaskEscalationRamp()
+        cancelNotificationsForCheckIn(checkInID: request.id)
+        activeCaptureRequest = nil
+
+        let returnDate = Date().addingTimeInterval(120.0)
+        let newCheckInID = "extra2m_\(UUID().uuidString.prefix(8))"
+        let captureSecs = PhotoProofSettings.photoCaptureSeconds
+
+        scheduledQueue.append(
+            ScheduledCheckIn(
+                checkInID: newCheckInID,
+                taskID: request.taskID,
+                taskTitle: request.taskTitle,
+                taskNotes: request.taskNotes,
+                isInitialCheck: request.isInitialCheck,
+                isRandomized: false,
+                fireDate: returnDate,
+                taskStart: request.taskStart,
+                taskEnd: max(request.taskEnd, returnDate.addingTimeInterval(TimeInterval(captureSecs + 60))),
+                captureSeconds: captureSecs
+            )
+        )
+
+        FocusNudgeScheduler.shared.scheduleExtra2MinReturn(
+            taskID: request.taskID,
+            title: request.taskTitle,
+            location: "",
+            taskNotes: request.taskNotes,
+            startDate: request.taskStart,
+            endDate: request.taskEnd,
+            requiresPhotoProof: true,
+            isPhotoCheckIn: true
+        )
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func reopenAfterExtra2Min(
+        taskID: String,
+        taskTitle: String,
+        taskNotes: String,
+        taskStart: Date,
+        taskEnd: Date
+    ) {
+        scheduledQueue.removeAll { $0.taskID == taskID && $0.checkInID.hasPrefix("extra2m_") }
+        let captureSecs = PhotoProofSettings.photoCaptureSeconds
+        activeCaptureRequest = ActivePhotoProofRequest(
+            id: "extra2m_open_\(UUID().uuidString.prefix(6))",
+            taskID: taskID,
+            taskTitle: taskTitle,
+            taskNotes: taskNotes,
+            isInitialCheck: false,
+            taskStart: taskStart,
+            taskEnd: taskEnd,
+            deadline: Date().addingTimeInterval(TimeInterval(captureSecs))
+        )
     }
 }

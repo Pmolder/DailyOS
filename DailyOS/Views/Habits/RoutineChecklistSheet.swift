@@ -71,7 +71,7 @@ struct RoutineChecklistSheet: View {
         let hours = totalMins / 60
         let mins = totalMins % 60
         let durationText = mins == 0 ? "\(hours)h" : "\(hours)h \(mins)m"
-        return "Next alarm \(nextMatch.alarm.formattedTime) • ~\(durationText) sleep if you lock in now"
+        return "\(nextMatch.alarm.formattedTime) wake • ~\(durationText) sleep"
     }
 
     var body: some View {

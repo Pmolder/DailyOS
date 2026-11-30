@@ -25,6 +25,12 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        // Global Notification Mute: ZERO banners, sounds, or badges while ANY alarm or photo-proof screen is open!
+        if AlarmSuppressionState.shared.isAnyAlarmScreenActiveSync {
+            completionHandler([])
+            return
+        }
+
         let userInfo = notification.request.content.userInfo
         if let alarmIDString = userInfo["alarmID"] as? String,
            let alarmUUID = UUID(uuidString: alarmIDString) {
@@ -32,19 +38,31 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
                 let alarms = SharedModelContainer.shared.fetchAlarms()
                 if let alarm = alarms.first(where: { $0.id == alarmUUID }),
                    AlarmEngine.shared.activeRingingAlarm == nil {
-                    AlarmEngine.shared.triggerAlarm(alarm)
+                    AlarmEngine.shared.triggerAlarm(alarm, forcePresent: false)
+                }
+                if AlarmSuppressionState.shared.isAnyAlarmScreenActive {
+                    completionHandler([])
+                } else {
+                    completionHandler([.banner, .list, .sound])
                 }
             }
+            return
         } else if let type = userInfo["type"] as? String, type == PhotoProofScheduler.notificationType {
             Task { @MainActor in
-                if FocusPiPManager.shared.isPiPActive {
-                    // Solid RED vibrating PiP pill is the sole alert while PiP is active — zero duplicate banners
+                if AlarmSuppressionState.shared.isAnyAlarmScreenActive || FocusPiPManager.shared.isPiPActive {
                     completionHandler([])
                 } else {
                     _ = PhotoProofScheduler.shared.handleNotificationInteraction(userInfo: userInfo)
-                    completionHandler([.banner, .sound, .list])
+                    completionHandler([])
                 }
             }
+            return
+        } else if let type = userInfo["type"] as? String,
+                  (type == FocusNudgeScheduler.taskEscalationType || type == FocusNudgeScheduler.extra2MinReturnType) {
+            Task { @MainActor in
+                _ = FocusNudgeScheduler.shared.handleNotificationTap(userInfo: userInfo)
+            }
+            completionHandler([])
             return
         } else if let type = userInfo["type"] as? String, type == FocusNudgeScheduler.startNudgeType {
             Task { @MainActor in
@@ -69,6 +87,8 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
                     )
                 }
             }
+            completionHandler([])
+            return
         }
         completionHandler([.banner, .list, .sound])
     }

@@ -19,6 +19,7 @@ struct FocusTabView: View {
     @ObservedObject private var sessionEngine = FocusAutoSessionEngine.shared
     @ObservedObject private var photoProofScheduler = PhotoProofScheduler.shared
     @ObservedObject private var calendarCompletions = CalendarEventCompletionStore.shared
+    @ObservedObject private var googleAuth = GoogleAuthService.shared
 
     @State private var viewMode: FocusViewMode = .day
     @State private var selectedDate: Date = ISOWeekCalendar.current.startOfDay(for: Date())
@@ -28,6 +29,26 @@ struct FocusTabView: View {
     @State private var showingNewTaskSheet: Bool = false
     @State private var newTaskInitialDate: Date = Date()
     @State private var editingTask: FocusTaskItem? = nil
+    @State private var showingGoogleCalendarPicker: Bool = false
+
+    private enum ChronologicalScheduleEntry: Identifiable {
+        case task(FocusTaskItem)
+        case synced(FocusBlockDisplayItem)
+
+        var id: String {
+            switch self {
+            case .task(let t): return "t_\(t.id.uuidString)"
+            case .synced(let b): return "b_\(b.id)"
+            }
+        }
+
+        var sortDate: Date {
+            switch self {
+            case .task(let t): return t.startTime ?? .distantFuture
+            case .synced(let b): return b.startDate
+            }
+        }
+    }
 
     // 120Hz ProMotion Animations & Shimmer
     @Namespace private var focusNS
@@ -137,6 +158,9 @@ struct FocusTabView: View {
             .sheet(item: $editingTask) { task in
                 FocusTaskEditorSheet(existingTask: task, initialDate: HabitItem.date(from: task.dayKey) ?? selectedDate)
             }
+            .sheet(isPresented: $showingGoogleCalendarPicker) {
+                GoogleCalendarPickerSheet()
+            }
         }
     }
 
@@ -184,6 +208,17 @@ struct FocusTabView: View {
             .fixedSize(horizontal: true, vertical: true)
             .background(Color(hex: "#16161D"), in: Capsule())
             .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
+
+            // Quick Google Calendar Filter Icon (only when Google Calendar is connected)
+            if googleAuth.isConnected && googleAuth.syncGoogleCalendarEnabled {
+                FrostedCircleButton(
+                    icon: "line.3.horizontal.decrease.circle",
+                    size: 36,
+                    tint: DailyOSTheme.skyGlow
+                ) {
+                    showingGoogleCalendarPicker = true
+                }
+            }
 
             // Quick-Launch Deep Work Timer Button (36×36pt)
             FrostedCircleButton(
@@ -237,13 +272,17 @@ struct FocusTabView: View {
                 activeAccountabilityBanner(active)
             }
 
-            // D. Clean Full-Width Schedule (Timed -> Calendar -> Anytime) OR Empty State
+            // D. Unified Chronological Schedule (Timed Tasks + Selected Google Calendar + Google Tasks) + Anytime
             if dayTasks.isEmpty && daySynced.isEmpty {
                 emptyDayCard
                     .padding(.top, 4)
             } else {
-                // Timed Tasks Section
-                if !timedTasks.isEmpty {
+                let chronologicalEntries: [ChronologicalScheduleEntry] = (
+                    timedTasks.map { ChronologicalScheduleEntry.task($0) }
+                    + daySynced.map { ChronologicalScheduleEntry.synced($0) }
+                ).sorted { $0.sortDate < $1.sortDate }
+
+                if !chronologicalEntries.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text(dayHeaderTitle(for: selectedDate))
@@ -259,85 +298,87 @@ struct FocusTabView: View {
                         }
                         .padding(.horizontal, 2)
 
-                        ForEach(Array(timedTasks.enumerated()), id: \.element.id) { idx, task in
-                            let _ = photoProofScheduler.logRevision
-                            let isLive = sessionEngine.activeSession?.id == task.id.uuidString
-                            FocusTaskCardRow(
-                                task: task,
-                                isLiveNow: isLive,
-                                showPlayButton: false,
-                                proofRecord: PhotoProofLogStore.record(for: task.id.uuidString),
-                                onToggleComplete: { toggleTaskCompletion(task) },
-                                onTapCard: {
-                                    if isLive {
-                                        sessionEngine.shouldPresentTimerSheet = true
-                                    } else {
-                                        editingTask = task
+                        ForEach(Array(chronologicalEntries.enumerated()), id: \.element.id) { idx, entry in
+                            switch entry {
+                            case .task(let task):
+                                let _ = photoProofScheduler.logRevision
+                                let isLive = sessionEngine.activeSession?.id == task.id.uuidString
+                                FocusTaskCardRow(
+                                    task: task,
+                                    isLiveNow: isLive,
+                                    showPlayButton: false,
+                                    proofRecord: PhotoProofLogStore.record(for: task.id.uuidString),
+                                    onToggleComplete: { toggleTaskCompletion(task) },
+                                    onTapCard: {
+                                        if isLive {
+                                            sessionEngine.shouldPresentTimerSheet = true
+                                        } else {
+                                            editingTask = task
+                                        }
+                                    },
+                                    onTogglePhotoProof: { togglePhotoProof(for: task) },
+                                    onPlayTimer: { launchTimer(for: task) }
+                                )
+                                .staggeredEntrance(index: idx)
+                                .transition(.dailyCardSpring)
+                                .contextMenu {
+                                    Button { launchTimer(for: task) } label: {
+                                        Label("Start Now", systemImage: "play.fill")
                                     }
-                                },
-                                onTogglePhotoProof: { togglePhotoProof(for: task) },
-                                onPlayTimer: { launchTimer(for: task) }
-                            )
-                            .staggeredEntrance(index: idx)
-                            .transition(.dailyCardSpring)
-                            .contextMenu {
-                                Button { editingTask = task } label: {
-                                    Label("Edit Task", systemImage: "pencil")
-                                }
-                                Button { moveTaskToTomorrow(task) } label: {
-                                    Label("Move to Tomorrow", systemImage: "arrow.right.circle")
-                                }
-                                Button(role: .destructive) { deleteTask(task) } label: {
-                                    Label("Delete Task", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Synced Google / Apple Calendar Blocks Section
-                if !daySynced.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("CALENDAR & SYNCED BLOCKS")
-                            .eyebrowStyle()
-                            .padding(.horizontal, 2)
-                            .padding(.top, timedTasks.isEmpty ? 0 : 4)
-
-                        ForEach(Array(daySynced.enumerated()), id: \.element.id) { idx, block in
-                            let _ = photoProofScheduler.logRevision
-                            let _ = calendarCompletions.revision
-                            let calKey = CalendarPhotoProofStore.stableKey(for: block)
-                            let completionKey = CalendarEventCompletionStore.eventKey(for: block)
-                            let isOptedIn = CalendarPhotoProofStore.isEnabled(forKey: calKey)
-                            let isDone = calendarCompletions.isCompleted(eventKey: completionKey)
-
-                            let isLiveBlock = sessionEngine.activeSession?.id == block.id || focusManager.activeFocusBlock?.id == block.id
-                            SyncedFocusBlockRow(
-                                block: block,
-                                isCurrent: isLiveBlock,
-                                isCompleted: isDone,
-                                isPhotoProofEnabled: isOptedIn,
-                                proofRecord: PhotoProofLogStore.record(for: calKey),
-                                onToggleComplete: {
-                                    toggleSyncedBlockCompletion(block, calKey: calKey, completionKey: completionKey)
-                                },
-                                onTapCard: {
-                                    if isLiveBlock {
-                                        sessionEngine.shouldPresentTimerSheet = true
+                                    Button { editingTask = task } label: {
+                                        Label("Edit Task", systemImage: "pencil")
                                     }
-                                },
-                                onTogglePhotoProof: {
-                                    toggleCalendarPhotoProof(for: block, key: calKey, currentlyEnabled: isOptedIn)
+                                    Button { moveTaskToTomorrow(task) } label: {
+                                        Label("Move to Tomorrow", systemImage: "arrow.right.circle")
+                                    }
+                                    Button(role: .destructive) { deleteTask(task) } label: {
+                                        Label("Delete Task", systemImage: "trash")
+                                    }
                                 }
-                            )
-                            .staggeredEntrance(index: idx)
-                            .transition(.dailyCardSpring)
-                            .contextMenu {
-                                if let manualID = block.manualBlockID {
-                                    Button(role: .destructive) {
-                                        focusManager.deleteScheduledTask(id: manualID)
+
+                            case .synced(let block):
+                                let _ = photoProofScheduler.logRevision
+                                let _ = calendarCompletions.revision
+                                let calKey = CalendarPhotoProofStore.stableKey(for: block)
+                                let completionKey = CalendarEventCompletionStore.eventKey(for: block)
+                                let isOptedIn = CalendarPhotoProofStore.isEnabled(forKey: calKey)
+                                let isDone = calendarCompletions.isCompleted(eventKey: completionKey)
+                                let isLiveBlock = sessionEngine.activeSession?.id == block.id || focusManager.activeFocusBlock?.id == block.id
+
+                                SyncedFocusBlockRow(
+                                    block: block,
+                                    isCurrent: isLiveBlock,
+                                    isCompleted: isDone,
+                                    isPhotoProofEnabled: isOptedIn,
+                                    proofRecord: PhotoProofLogStore.record(for: calKey),
+                                    onToggleComplete: {
+                                        toggleSyncedBlockCompletion(block, calKey: calKey, completionKey: completionKey)
+                                    },
+                                    onTapCard: {
+                                        if isLiveBlock {
+                                            sessionEngine.shouldPresentTimerSheet = true
+                                        } else if !isDone {
+                                            launchTimer(for: block, calKey: calKey, isOptedIn: isOptedIn)
+                                        }
+                                    },
+                                    onTogglePhotoProof: {
+                                        toggleCalendarPhotoProof(for: block, key: calKey, currentlyEnabled: isOptedIn)
+                                    }
+                                )
+                                .staggeredEntrance(index: idx)
+                                .transition(.dailyCardSpring)
+                                .contextMenu {
+                                    Button {
+                                        launchTimer(for: block, calKey: calKey, isOptedIn: isOptedIn)
                                     } label: {
-                                        Label("Delete Block", systemImage: "trash")
+                                        Label("Start Focus", systemImage: "play.fill")
+                                    }
+                                    if let manualID = block.manualBlockID {
+                                        Button(role: .destructive) {
+                                            focusManager.deleteScheduledTask(id: manualID)
+                                        } label: {
+                                            Label("Delete Block", systemImage: "trash")
+                                        }
                                     }
                                 }
                             }
@@ -596,9 +637,6 @@ struct FocusTabView: View {
                     Text(weekRangeLabel)
                         .font(.system(size: 16, weight: .bold, design: .rounded))
                         .foregroundStyle(Color.white)
-                    Text("Tap a day to focus • Tap + to add a task")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(DailyOSTheme.eyebrow)
                 }
 
                 Spacer()
@@ -740,15 +778,9 @@ struct FocusTabView: View {
                 .frame(width: 54, height: 54)
                 .background(DailyOSTheme.skyGlow.opacity(0.14), in: Circle())
 
-            Text("Clear Schedule for \(dayShortTitle(for: selectedDate))")
+            Text("Clear • \(dayShortTitle(for: selectedDate))")
                 .font(.system(size: 17, weight: .bold, design: .rounded))
                 .foregroundStyle(Color.white)
-
-            Text("Add a timed block or anytime task, or jump straight into a Deep Work session.")
-                .font(.system(size: 13, weight: .medium, design: .rounded))
-                .foregroundStyle(DailyOSTheme.eyebrow)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 8)
 
             HStack(spacing: 10) {
                 Button {
@@ -1098,18 +1130,27 @@ private struct FocusTaskCardRow: View {
     @State private var burstTrigger: Int = 0
     @State private var pulseLiveDot: Bool = false
 
+    private static let missedRed = Color(hex: "#EF4444")
+
+    private var isMissed: Bool {
+        guard !task.isCompleted, !isLiveNow, let start = task.startTime else { return false }
+        let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
+        return end < Date()
+    }
+
     private var timelineAccent: Color {
         if task.isCompleted { return DailyOSTheme.emerald }
         if isLiveNow { return DailyOSTheme.emerald }
+        if isMissed { return Self.missedRed }
         return task.startTime != nil ? DailyOSTheme.skyGlow : DailyOSTheme.indigoGlow
     }
 
     var body: some View {
         HStack(spacing: 11) {
-            // Left Vertical Accent Timeline Bar
+            // Left Vertical Accent Timeline Bar (Soft Red when Missed, Emerald when Done/Live)
             Capsule()
-                .fill(timelineAccent.opacity(task.isCompleted ? 0.45 : 0.90))
-                .frame(width: 3, height: 40)
+                .fill(timelineAccent.opacity(task.isCompleted ? 0.50 : 0.95))
+                .frame(width: isMissed ? 3.5 : 3, height: 40)
 
             // 1-Tap Completion Check Circle with Visible 8-Spark Burst & Pop Bounce
             Button {
@@ -1123,7 +1164,12 @@ private struct FocusTaskCardRow: View {
                         .frame(width: 26, height: 26)
                         .overlay(
                             Circle()
-                                .stroke(task.isCompleted ? DailyOSTheme.emerald : Color.white.opacity(0.28), lineWidth: 2)
+                                .stroke(
+                                    task.isCompleted
+                                        ? DailyOSTheme.emerald
+                                        : (isMissed ? Self.missedRed.opacity(0.65) : Color.white.opacity(0.28)),
+                                    lineWidth: 2
+                                )
                         )
                     if task.isCompleted {
                         Image(systemName: "checkmark")
@@ -1155,8 +1201,8 @@ private struct FocusTaskCardRow: View {
 
                         Text(task.title)
                             .font(.system(size: 15, weight: .bold, design: .rounded))
-                            .strikethrough(task.isCompleted, color: DailyOSTheme.eyebrow)
-                            .foregroundStyle(task.isCompleted ? DailyOSTheme.eyebrow : Color.white)
+                            .strikethrough(task.isCompleted, color: Color.white.opacity(0.45))
+                            .foregroundStyle(task.isCompleted ? Color.white.opacity(0.75) : Color.white)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                     }
@@ -1174,7 +1220,7 @@ private struct FocusTaskCardRow: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(
-                            (task.isCompleted ? DailyOSTheme.eyebrow : timelineAccent).opacity(0.14),
+                            (task.isCompleted ? DailyOSTheme.eyebrow : timelineAccent).opacity(isMissed ? 0.18 : 0.14),
                             in: Capsule()
                         )
 
@@ -1254,10 +1300,15 @@ private struct FocusTaskCardRow: View {
         .ambientCard(
             accent: isLiveNow
                 ? DailyOSTheme.emerald
-                : (task.isCompleted ? DailyOSTheme.emerald : (task.requiresPhotoProof ? DailyOSTheme.skyGlow : nil)),
+                : (task.isCompleted ? DailyOSTheme.emerald : (isMissed ? Self.missedRed : (task.requiresPhotoProof ? DailyOSTheme.skyGlow : nil))),
             cornerRadius: 18,
-            washOpacity: isLiveNow ? 0.12 : 0.06
+            washOpacity: isLiveNow ? 0.12 : (isMissed ? 0.09 : 0.06)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(isMissed ? Self.missedRed.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
+        .opacity(task.isCompleted ? 0.52 : 1.0)
     }
 }
 
@@ -1305,7 +1356,14 @@ private struct SyncedFocusBlockRow: View {
     @State private var burstTrigger: Int = 0
     @State private var pulseLiveDot: Bool = false
 
+    private static let missedRed = Color(hex: "#EF4444")
+
+    private var isMissed: Bool {
+        !isCompleted && !isCurrent && block.endDate < Date()
+    }
+
     private var sourceColor: Color {
+        if isMissed { return Self.missedRed }
         switch block.source {
         case .googleCalendar: return DailyOSTheme.skyGlow
         case .googleTasks: return DailyOSTheme.indigoGlow
@@ -1316,9 +1374,9 @@ private struct SyncedFocusBlockRow: View {
 
     private var compactSourceTag: String {
         switch block.source {
-        case .googleCalendar: return "Google Cal"
-        case .googleTasks: return "Google Tasks"
-        case .appleCalendar: return "Apple Cal"
+        case .googleCalendar: return "Google"
+        case .googleTasks: return "Tasks"
+        case .appleCalendar: return "Apple"
         case .local: return "Focus"
         }
     }
@@ -1326,8 +1384,8 @@ private struct SyncedFocusBlockRow: View {
     var body: some View {
         HStack(spacing: 11) {
             Capsule()
-                .fill((isCompleted ? DailyOSTheme.emerald : sourceColor).opacity(isCompleted ? 0.45 : 0.90))
-                .frame(width: 3, height: 40)
+                .fill((isCompleted ? DailyOSTheme.emerald : sourceColor).opacity(isCompleted ? 0.50 : 0.95))
+                .frame(width: isMissed ? 3.5 : 3, height: 40)
 
             Button {
                 if !isCompleted { burstTrigger += 1 }
@@ -1340,7 +1398,12 @@ private struct SyncedFocusBlockRow: View {
                         .frame(width: 26, height: 26)
                         .overlay(
                             Circle()
-                                .stroke(isCompleted ? DailyOSTheme.emerald : Color.white.opacity(0.28), lineWidth: 2)
+                                .stroke(
+                                    isCompleted
+                                        ? DailyOSTheme.emerald
+                                        : (isMissed ? Self.missedRed.opacity(0.65) : Color.white.opacity(0.28)),
+                                    lineWidth: 2
+                                )
                         )
                     if isCompleted {
                         Image(systemName: "checkmark")
@@ -1371,8 +1434,8 @@ private struct SyncedFocusBlockRow: View {
 
                         Text(block.title)
                             .font(.system(size: 15, weight: .bold, design: .rounded))
-                            .strikethrough(isCompleted, color: DailyOSTheme.eyebrow)
-                            .foregroundStyle(isCompleted ? DailyOSTheme.eyebrow : Color.white)
+                            .strikethrough(isCompleted, color: Color.white.opacity(0.45))
+                            .foregroundStyle(isCompleted ? Color.white.opacity(0.75) : Color.white)
                             .lineLimit(2)
                     }
 
@@ -1389,7 +1452,7 @@ private struct SyncedFocusBlockRow: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(
-                            (isCompleted ? DailyOSTheme.eyebrow : sourceColor).opacity(0.14),
+                            (isCompleted ? DailyOSTheme.eyebrow : sourceColor).opacity(isMissed ? 0.18 : 0.14),
                             in: Capsule()
                         )
 
@@ -1448,10 +1511,15 @@ private struct SyncedFocusBlockRow: View {
         }
         .padding(14)
         .ambientCard(
-            accent: isCurrent ? DailyOSTheme.emerald : (isCompleted ? DailyOSTheme.emerald : (isPhotoProofEnabled ? DailyOSTheme.skyGlow : nil)),
+            accent: isCurrent ? DailyOSTheme.emerald : (isCompleted ? DailyOSTheme.emerald : (isMissed ? Self.missedRed : (isPhotoProofEnabled ? DailyOSTheme.skyGlow : nil))),
             cornerRadius: 18,
-            washOpacity: isCurrent ? 0.12 : 0.08
+            washOpacity: isCurrent ? 0.12 : (isMissed ? 0.09 : 0.08)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(isMissed ? Self.missedRed.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
+        .opacity(isCompleted ? 0.52 : 1.0)
     }
 }
 
@@ -1708,7 +1776,7 @@ struct FocusActiveTimerSheet: View {
                                         Image(systemName: sessionEngine.adHocRequiresPhotoProof ? "camera.fill" : "camera")
                                             .font(.system(size: 13, weight: .semibold))
                                             .symbolEffect(.bounce, value: sessionEngine.adHocRequiresPhotoProof)
-                                        Text(sessionEngine.adHocRequiresPhotoProof ? "Photo Proof: ON (2m + spot-checks)" : "Photo Proof: OFF")
+                                        Text(sessionEngine.adHocRequiresPhotoProof ? "Photo Proof: ON" : "Photo Proof: OFF")
                                             .font(.system(size: 12.5, weight: .bold, design: .rounded))
                                     }
                                     .foregroundStyle(sessionEngine.adHocRequiresPhotoProof ? DailyOSTheme.emerald : DailyOSTheme.eyebrow)
@@ -1729,13 +1797,6 @@ struct FocusActiveTimerSheet: View {
                             }
                         }
 
-                        if sessionEngine.activeSession?.isScheduledWallClock == true && !sessionEngine.isTrackingDeepWork {
-                            Text("Scheduled block is ticking on wall clock — tap Resume to log Active Deep Work.")
-                                .font(.system(size: 12, weight: .medium, design: .rounded))
-                                .foregroundStyle(DailyOSTheme.eyebrow)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 32)
-                        }
                     }
                 }
 
@@ -2140,6 +2201,90 @@ struct FocusTaskAlarmFullScreenView: View {
                 cameraVM.stopSession()
             }
         }
+    }
+}
+
+// MARK: - Google Calendar Picker Sheet (Primary Only by Default — Zero Unwanted Shared Calendars)
+
+struct GoogleCalendarPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var focusManager = FocusAccountabilityManager.shared
+    @State private var isLoading = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                DailyOSTheme.canvas.ignoresSafeArea()
+
+                if isLoading && focusManager.availableGoogleCalendars.isEmpty {
+                    ProgressView()
+                        .tint(DailyOSTheme.skyGlow)
+                } else if focusManager.availableGoogleCalendars.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "calendar")
+                            .font(.system(size: 28, weight: .medium))
+                            .foregroundStyle(DailyOSTheme.eyebrow)
+                        Text("No Google Calendars Found")
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundStyle(Color.white)
+                    }
+                } else {
+                    List {
+                        Section {
+                            ForEach(focusManager.availableGoogleCalendars) { cal in
+                                let isOn = focusManager.selectedGoogleCalendarIDs.contains(cal.id)
+                                Toggle(
+                                    isOn: Binding(
+                                        get: { isOn },
+                                        set: { _ in
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            focusManager.toggleGoogleCalendar(cal.id)
+                                        }
+                                    )
+                                ) {
+                                    HStack(spacing: 10) {
+                                        Circle()
+                                            .fill(Color(hex: cal.backgroundColorHex))
+                                            .frame(width: 10, height: 10)
+
+                                        Text(cal.summary)
+                                            .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(Color.white)
+                                            .lineLimit(1)
+
+                                        if cal.isPrimary {
+                                            Text("Primary")
+                                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                                .foregroundStyle(DailyOSTheme.skyGlow)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(DailyOSTheme.skyGlow.opacity(0.16), in: Capsule())
+                                        }
+                                    }
+                                }
+                                .tint(DailyOSTheme.skyGlow)
+                                .listRowBackground(DailyOSTheme.card)
+                            }
+                        }
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .navigationTitle("Google Calendars")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .task {
+                isLoading = true
+                await focusManager.refreshGoogleCalendars()
+                isLoading = false
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }
 

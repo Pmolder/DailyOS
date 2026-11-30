@@ -87,6 +87,19 @@ struct ContentView: View {
         ) { proofRequest in
             PhotoProofCaptureSheet(request: proofRequest)
         }
+        // Scheduled Task 3-Min Escalation / Start Screen (1% → 50% 30s ramp + Extra 2 min ready buffer)
+        .fullScreenCover(
+            item: Binding(
+                get: {
+                    (alarmEngine.isAlarmRinging || photoProofScheduler.activeCaptureRequest != nil)
+                        ? nil
+                        : sessionEngine.activeTaskEscalation
+                },
+                set: { if $0 == nil, let esc = sessionEngine.activeTaskEscalation { sessionEngine.dismissTaskEscalation(esc) } }
+            )
+        ) { escalation in
+            TaskEscalationSheet(escalation: escalation)
+        }
         // Un-dismissible full-screen Focus Task Check-In Alarm / Evasion Penalty cover
         .fullScreenCover(
             isPresented: Binding(
@@ -94,6 +107,7 @@ struct ContentView: View {
                     focusManager.isFocusAlarmFullScreenPresented
                     && !alarmEngine.isAlarmRinging
                     && photoProofScheduler.activeCaptureRequest == nil
+                    && sessionEngine.activeTaskEscalation == nil
                 },
                 set: { _ in }
             )
@@ -107,6 +121,7 @@ struct ContentView: View {
                     sessionEngine.shouldPresentTimerSheet
                     && !alarmEngine.isAlarmRinging
                     && photoProofScheduler.activeCaptureRequest == nil
+                    && sessionEngine.activeTaskEscalation == nil
                     && !focusManager.isFocusAlarmFullScreenPresented
                 },
                 set: { sessionEngine.shouldPresentTimerSheet = $0 }
@@ -165,6 +180,7 @@ struct ContentView: View {
         guard currentKey != lastActiveDayKey else { return }
         lastActiveDayKey = currentKey
         dayRolloverToken = UUID()
+        alarmEngine.syncWithAlarms()
         WidgetSyncCoordinator.syncSnapshotFromStore()
         Task {
             await DailyNotificationManager.shared.refreshScheduledNotifications()

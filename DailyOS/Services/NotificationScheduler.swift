@@ -2,6 +2,13 @@ import Foundation
 import UserNotifications
 import Combine
 import SwiftData
+#if canImport(AlarmKit)
+import AlarmKit
+import SwiftUI
+
+@available(iOS 26.0, *)
+struct DailyOSAlarmMetadata: AlarmMetadata {}
+#endif
 
 struct QueuedNotificationSummary: Identifiable {
     let id: String
@@ -129,11 +136,11 @@ final class NotificationScheduler: ObservableObject {
 
             let content = UNMutableNotificationContent()
             if isEvasionBurst {
-                content.title = "⚠️ Evasion Detected — Alarm Still Active!"
-                content.body = "\(taskTitle): Open DailyOS immediately to submit live photo proof!"
+                content.title = "Photo check-in"
+                content.body = taskTitle
             } else {
-                content.title = "🚨 Task Alarm Active: \(taskTitle)"
-                content.body = "Open DailyOS to submit live photo proof!"
+                content.title = "Photo check-in"
+                content.body = taskTitle
             }
             content.categoryIdentifier = Self.focusTaskAlarmCategoryIdentifier
             content.interruptionLevel = .timeSensitive
@@ -181,10 +188,8 @@ final class NotificationScheduler: ObservableObject {
         for idx in 0..<20 {
             let fireDelay = baseDelay + TimeInterval(idx) * 6.0
             let content = UNMutableNotificationContent()
-            content.title = idx == 0
-                ? "📸 Focus Proof Due: \(taskTitle)"
-                : "🚨 Task Alarm Active: \(taskTitle)"
-            content.body = "Open DailyOS to submit live photo proof!"
+            content.title = "Photo check-in"
+            content.body = taskTitle
             content.categoryIdentifier = Self.focusTaskAlarmCategoryIdentifier
             content.interruptionLevel = .timeSensitive
             content.sound = UNNotificationSound(named: UNNotificationSoundName("focus_warning.wav"))
@@ -244,8 +249,8 @@ final class NotificationScheduler: ObservableObject {
         for alarm in alarms where alarm.isEnabled && alarm.bedtimeReminderEnabled {
             let bed = alarm.bedtimeSchedule()
             let content = UNMutableNotificationContent()
-            content.title = "🌙 Wind-Down for \(alarm.formattedTime) Wake"
-            content.body = "Start Night Routine now & lights out by \(bed.lightsOutText) for \(alarm.sleepCycleCount) full sleep cycles (\(alarm.sleepDurationHoursText))."
+            content.title = "Wind-down • \(alarm.formattedTime) wake"
+            content.body = "Lights out by \(bed.lightsOutText) (\(alarm.sleepCycleCount) cycles)."
             content.sound = .default
             content.interruptionLevel = .timeSensitive
             content.userInfo = [
@@ -260,7 +265,7 @@ final class NotificationScheduler: ObservableObject {
                 comps.calendar = ISOWeekCalendar.current
                 comps.hour = bed.windDownHour
                 comps.minute = bed.windDownMinute
-                let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: !activeDays.isEmpty)
+                let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
                 let req = UNNotificationRequest(identifier: "bedtime_lockin_\(alarm.id.uuidString)_all", content: content, trigger: trigger)
                 if (try? await center.add(req)) != nil {
                     totalScheduled += 1
@@ -268,7 +273,6 @@ final class NotificationScheduler: ObservableObject {
             } else {
                 for wakeWeekday in activeDays.sorted() {
                     guard totalScheduled < Self.maxPendingLimit else { break }
-                    // Shift weekday back by 1 if wind-down occurs the evening before wake time
                     let targetWeekday: Int
                     if bed.fallsOnPreviousDay {
                         targetWeekday = (wakeWeekday == 1) ? 7 : (wakeWeekday - 1)
@@ -289,67 +293,111 @@ final class NotificationScheduler: ObservableObject {
             }
         }
 
-        // 1. Wake alarm 20-alert fallback burst spaced 5s apart
-        let enabledAlarmsWithDates: [(alarm: AlarmItem, nextDate: Date)] = alarms
-            .filter { $0.isEnabled }
-            .compactMap { alarm in
-                guard let nextDate = alarm.nextTriggerDate(after: now) else { return nil }
-                return (alarm, nextDate)
-            }
-            .sorted { $0.nextDate < $1.nextDate }
+        // 1. Native Repeating Daily / Weekday Wake-Up Alarms (+0s, +30s, +60s Time-Sensitive Bursts)
+        // Uses UNCalendarNotificationTrigger(..., repeats: true) so alarms NEVER silently drop off after a few days!
+        let enabledAlarms = alarms.filter { $0.isEnabled }
+        let alarmBudgetCap = max(totalScheduled, min(Self.maxPendingLimit - 12, totalScheduled + 30))
 
-        let maxAlarmBurstsToQueue = min(enabledAlarmsWithDates.count, 1)
+        for alarm in enabledAlarms {
+            guard totalScheduled < alarmBudgetCap else { break }
 
-        for entryIndex in 0..<maxAlarmBurstsToQueue {
-            let entry = enabledAlarmsWithDates[entryIndex]
-            let alarm = entry.alarm
-            let baseDate = entry.nextDate
+            let soundFileName = WavFileSynthesizer.ensureSoundscapeWavInstalled(for: alarm.soundscape)
+            let activeDays = alarm.repeatDays.sorted()
+            let isDaily = activeDays.isEmpty || activeDays.count == 7
+            let staggerOffsets: [Int] = {
+                let neededPerOffset = isDaily ? 1 : activeDays.count
+                let slotsLeft = max(0, alarmBudgetCap - totalScheduled)
+                if slotsLeft >= neededPerOffset * 3 { return [0, 30, 60] }
+                if slotsLeft >= neededPerOffset * 2 { return [0, 30] }
+                return [0]
+            }()
 
-            for burstIndex in 0..<Self.alarmBurstCount {
-                guard totalScheduled < Self.maxPendingLimit else { break }
+            let nextPreviewDate = alarm.nextTriggerDate(after: now) ?? now
 
-                let fireDate = baseDate.addingTimeInterval(TimeInterval(burstIndex * Int(Self.alarmBurstSpacingSeconds)))
-                let timeInterval = fireDate.timeIntervalSince(now)
-                guard timeInterval >= 1.0 else { continue }
-
-                let content = UNMutableNotificationContent()
-                content.title = "⏰ \(alarm.displayLabel) (\(burstIndex + 1)/\(Self.alarmBurstCount))"
-                content.body = "Mission required: \(alarm.missionSummary). Open DailyOS now!"
-                content.categoryIdentifier = Self.alarmCategoryIdentifier
-                content.interruptionLevel = .timeSensitive
-                content.userInfo = [
-                    "type": "alarm_burst",
-                    "alarmID": alarm.id.uuidString,
-                    "burstIndex": burstIndex
-                ]
-
-                if let soundFile = alarm.tone.bundledFileName {
-                    content.sound = UNNotificationSound(named: UNNotificationSoundName(soundFile))
-                } else {
-                    content.sound = UNNotificationSound(named: UNNotificationSoundName("nuclear_siren.wav"))
-                }
-
-                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: timeInterval, repeats: false)
-                let requestID = "alarm_burst_\(alarm.id.uuidString)_\(burstIndex)"
-                let request = UNNotificationRequest(identifier: requestID, content: content, trigger: trigger)
-
-                do {
-                    try await center.add(request)
-                    totalScheduled += 1
-                    alarmBurstScheduled += 1
-                    summaries.append(
-                        QueuedNotificationSummary(
-                            id: requestID,
-                            title: content.title,
-                            subtitle: "Wake Fallback Burst #\(burstIndex + 1)",
-                            fireDate: fireDate,
-                            isAlarmBurst: true
-                        )
+            if isDaily {
+                for (burstIdx, secOffset) in staggerOffsets.enumerated() {
+                    guard totalScheduled < alarmBudgetCap else { break }
+                    let shifted = shiftedHourMinuteSecond(
+                        hour: alarm.hour,
+                        minute: alarm.minute,
+                        weekday: nil,
+                        addingSeconds: secOffset
                     )
-                } catch {
-                    print("[NotificationScheduler] Failed scheduling alarm burst: \(error.localizedDescription)")
+
+                    var comps = DateComponents()
+                    comps.calendar = ISOWeekCalendar.current
+                    comps.hour = shifted.hour
+                    comps.minute = shifted.minute
+                    comps.second = shifted.second
+
+                    let content = makeWakeAlarmContent(alarm: alarm, soundFileName: soundFileName, burstIndex: burstIdx)
+                    let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+                    let requestID = "alarm_wake_\(alarm.id.uuidString)_daily_\(secOffset)"
+                    let request = UNNotificationRequest(identifier: requestID, content: content, trigger: trigger)
+
+                    do {
+                        try await center.add(request)
+                        totalScheduled += 1
+                        alarmBurstScheduled += 1
+                        if burstIdx == 0 {
+                            summaries.append(
+                                QueuedNotificationSummary(
+                                    id: requestID,
+                                    title: alarm.displayLabel,
+                                    subtitle: "Daily \(alarm.formattedTime)",
+                                    fireDate: nextPreviewDate,
+                                    isAlarmBurst: true
+                                )
+                            )
+                        }
+                    } catch {
+                        print("[NotificationScheduler] Failed scheduling daily repeating alarm: \(error.localizedDescription)")
+                    }
                 }
+            } else {
+                for weekday in activeDays {
+                    for (burstIdx, secOffset) in staggerOffsets.enumerated() {
+                        guard totalScheduled < alarmBudgetCap else { break }
+                        let shifted = shiftedHourMinuteSecond(
+                            hour: alarm.hour,
+                            minute: alarm.minute,
+                            weekday: weekday,
+                            addingSeconds: secOffset
+                        )
+
+                        var comps = DateComponents()
+                        comps.calendar = ISOWeekCalendar.current
+                        comps.weekday = shifted.weekday
+                        comps.hour = shifted.hour
+                        comps.minute = shifted.minute
+                        comps.second = shifted.second
+
+                        let content = makeWakeAlarmContent(alarm: alarm, soundFileName: soundFileName, burstIndex: burstIdx)
+                        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+                        let requestID = "alarm_wake_\(alarm.id.uuidString)_w\(weekday)_\(secOffset)"
+                        let request = UNNotificationRequest(identifier: requestID, content: content, trigger: trigger)
+
+                        do {
+                            try await center.add(request)
+                            totalScheduled += 1
+                            alarmBurstScheduled += 1
+                        } catch {
+                            print("[NotificationScheduler] Failed scheduling weekday repeating alarm: \(error.localizedDescription)")
+                        }
+                    }
+                }
+                summaries.append(
+                    QueuedNotificationSummary(
+                        id: "alarm_wake_summary_\(alarm.id.uuidString)",
+                        title: alarm.displayLabel,
+                        subtitle: "Repeating \(alarm.formattedTime)",
+                        fireDate: nextPreviewDate,
+                        isAlarmBurst: true
+                    )
+                )
             }
+
+            await syncNativeAlarmKitIfAvailable(for: alarm)
         }
 
         // 2. Fill remaining queue slots up to 64 with upcoming habit reminders
@@ -382,8 +430,8 @@ final class NotificationScheduler: ObservableObject {
             let dateKey = HabitItem.dateKey(for: fireDate)
 
             let content = UNMutableNotificationContent()
-            content.title = event.isSnoozed ? "🔔 Snoozed: \(habit.title)" : "✓ \(habit.timeOfDay.displayName) Habit: \(habit.title)"
-            content.body = habit.notes.isEmpty ? "Hold to Mark Done or Snooze 15m." : habit.notes
+            content.title = event.isSnoozed ? "Snoozed • \(habit.title)" : habit.title
+            content.body = habit.notes.isEmpty ? habit.timeOfDay.displayName : habit.notes
             content.categoryIdentifier = Self.habitCategoryIdentifier
             content.interruptionLevel = .timeSensitive
             content.userInfo = [
@@ -429,10 +477,138 @@ final class NotificationScheduler: ObservableObject {
         self.queuedSummaries = summaries
     }
 
+    // MARK: - Repeating Wake Alarm Helpers + Optional iOS 26 AlarmKit Hook
+
+    private func makeWakeAlarmContent(
+        alarm: AlarmItem,
+        soundFileName: String,
+        burstIndex: Int
+    ) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.title = "\(alarm.formattedTime) • \(alarm.displayLabel)"
+        content.body = alarm.missionSummary
+        content.categoryIdentifier = Self.alarmCategoryIdentifier
+        content.interruptionLevel = .timeSensitive
+        content.threadIdentifier = "alarm_wake_\(alarm.id.uuidString)"
+        content.sound = UNNotificationSound(named: UNNotificationSoundName(soundFileName))
+        content.userInfo = [
+            "type": "alarm_burst",
+            "alarmID": alarm.id.uuidString,
+            "burstIndex": burstIndex
+        ]
+        return content
+    }
+
+    private func shiftedHourMinuteSecond(
+        hour: Int,
+        minute: Int,
+        weekday: Int?,
+        addingSeconds: Int
+    ) -> (hour: Int, minute: Int, second: Int, weekday: Int?) {
+        let totalSecs = (hour * 3600) + (minute * 60) + addingSeconds
+        let dayOverflow = totalSecs / 86400
+        let modSecs = totalSecs % 86400
+        let newHour = modSecs / 3600
+        let newMinute = (modSecs % 3600) / 60
+        let newSecond = modSecs % 60
+        let newWeekday: Int? = weekday.map { w in
+            if dayOverflow == 0 { return w }
+            return ((w - 1 + dayOverflow) % 7) + 1
+        }
+        return (newHour, newMinute, newSecond, newWeekday)
+    }
+
+    private func syncNativeAlarmKitIfAvailable(for alarm: AlarmItem) async {
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            do {
+                let manager = AlarmManager.shared
+                if manager.authorizationState == .notDetermined {
+                    _ = try await manager.requestAuthorization()
+                }
+                guard manager.authorizationState == .authorized else { return }
+
+                let time = Alarm.Schedule.Relative.Time(hour: alarm.hour, minute: alarm.minute)
+                let weekdays = mapToLocaleWeekdays(alarm.repeatDays)
+                let recurrence: Alarm.Schedule.Relative.Recurrence = weekdays.isEmpty
+                    ? .weekly([.monday, .tuesday, .wednesday, .thursday, .friday, .saturday, .sunday])
+                    : .weekly(weekdays)
+                let schedule = Alarm.Schedule.relative(.init(time: time, repeats: recurrence))
+
+                let alert = AlarmPresentation.Alert(
+                    title: LocalizedStringResource(stringLiteral: alarm.displayLabel),
+                    stopButton: AlarmButton(text: "Wake", textColor: .white, systemImageName: "sun.max.fill")
+                )
+                let attributes = AlarmAttributes(
+                    presentation: AlarmPresentation(alert: alert),
+                    metadata: DailyOSAlarmMetadata(),
+                    tintColor: .orange
+                )
+                let config = AlarmManager.AlarmConfiguration(
+                    countdownDuration: nil,
+                    schedule: schedule,
+                    attributes: attributes,
+                    sound: .default
+                )
+                _ = try await manager.schedule(id: alarm.id, configuration: config)
+            } catch {
+                // Graceful fallback: repeating UNCalendarNotificationTrigger + AlarmAudioManager remain active
+                print("[NotificationScheduler] AlarmKit fallback notice: \(error.localizedDescription)")
+            }
+        }
+        #endif
+    }
+
+    #if canImport(AlarmKit)
+    @available(iOS 26.0, *)
+    private func mapToLocaleWeekdays(_ days: [Int]) -> [Locale.Weekday] {
+        days.compactMap { raw in
+            switch raw {
+            case 1: return .sunday
+            case 2: return .monday
+            case 3: return .tuesday
+            case 4: return .wednesday
+            case 5: return .thursday
+            case 6: return .friday
+            case 7: return .saturday
+            default: return nil
+            }
+        }
+    }
+    #endif
+
+    /// Clears delivered wake alerts for today without cancelling tomorrow's repeating calendar triggers.
+    func clearDeliveredAlarmNotifications(for alarmID: UUID) {
+        let wakePrefix = "alarm_wake_\(alarmID.uuidString)_"
+        let legacyPrefix = "alarm_burst_\(alarmID.uuidString)_"
+        center.getDeliveredNotifications { [weak self] notifications in
+            let ids = notifications
+                .map(\.request.identifier)
+                .filter { $0.hasPrefix(wakePrefix) || $0.hasPrefix(legacyPrefix) }
+            if !ids.isEmpty {
+                self?.center.removeDeliveredNotifications(withIdentifiers: ids)
+            }
+        }
+    }
+
+    /// Cancels both pending repeating requests and delivered alerts (used when disabling or deleting an alarm).
     func cancelAlarmBurstNotifications(for alarmID: UUID) {
-        let identifiers = (0..<Self.alarmBurstCount).map { "alarm_burst_\(alarmID.uuidString)_\($0)" }
-        center.removePendingNotificationRequests(withIdentifiers: identifiers)
-        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+        let wakePrefix = "alarm_wake_\(alarmID.uuidString)_"
+        let legacyPrefix = "alarm_burst_\(alarmID.uuidString)_"
+        center.getPendingNotificationRequests { [weak self] requests in
+            let ids = requests
+                .map(\.identifier)
+                .filter { $0.hasPrefix(wakePrefix) || $0.hasPrefix(legacyPrefix) }
+            if !ids.isEmpty {
+                self?.center.removePendingNotificationRequests(withIdentifiers: ids)
+            }
+        }
+        clearDeliveredAlarmNotifications(for: alarmID)
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            try? AlarmManager.shared.stop(id: alarmID)
+        }
+        #endif
     }
 
     // MARK: - Interactive Notification & Dismissal Handling
@@ -468,13 +644,13 @@ final class NotificationScheduler: ObservableObject {
             return
         }
 
-        // 2. Wake Alarm Burst Notification Tap
+        // 2. Wake Alarm Notification Tap
         if let alarmIDString = userInfo["alarmID"] as? String,
            let alarmUUID = UUID(uuidString: alarmIDString) {
             let alarms = SharedModelContainer.shared.fetchAlarms()
             if let matchingAlarm = alarms.first(where: { $0.id == alarmUUID }),
                AlarmEngine.shared.activeRingingAlarm == nil {
-                AlarmEngine.shared.triggerAlarm(matchingAlarm)
+                AlarmEngine.shared.triggerAlarm(matchingAlarm, forcePresent: true)
             }
             return
         }

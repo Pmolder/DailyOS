@@ -43,6 +43,8 @@ enum AppResetManager {
         }
 
         GoogleAuthService.shared.signOut()
+        GoogleCalendarSelectionStore.clearAll()
+        AlarmSuppressionState.shared.resetAll()
         KeychainService.saveGoogleClientID("")
         KeychainService.deleteGeminiAPIKey()
         WakeQRStorage.clear()

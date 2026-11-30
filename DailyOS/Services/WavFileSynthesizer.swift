@@ -74,6 +74,19 @@ enum WavFileSynthesizer {
         }
     }
 
+    /// Ensures the procedural `.wav` file for the selected `AlarmSoundscape` exists in `~/Library/Sounds`
+    /// so repeating lock-screen `UNNotificationSound(named:)` alerts play the exact chosen soundscape.
+    @discardableResult
+    static func ensureSoundscapeWavInstalled(for soundscape: AlarmSoundscape) -> String {
+        let fileName = soundscape.fileName
+        let targetURL = librarySoundsDirectory.appendingPathComponent(fileName)
+        if !FileManager.default.fileExists(atPath: targetURL.path) {
+            let wavData = AlarmSoundSynthesizer.wavData(for: soundscape)
+            try? wavData.write(to: targetURL, options: .atomic)
+        }
+        return fileName
+    }
+
     /// Returns a URL for a sound file, checking `Bundle.main` first, then `~/Library/Sounds`.
     static func resolveSoundURL(fileName: String) -> URL? {
         let nsName = fileName as NSString

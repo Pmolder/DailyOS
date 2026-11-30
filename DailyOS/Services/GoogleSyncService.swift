@@ -38,11 +38,23 @@ enum GoogleSyncService {
         let timeMin = isoFormatterStandard.string(from: timeMinDate)
         let timeMax = isoFormatterStandard.string(from: timeMaxDate)
 
-        // 1. Fetch user's calendar list so secondary calendars (e.g., KOOL, Work, Study) are included
-        let calendars = await fetchCalendarList(accessToken: accessToken)
-        let targetCalendars = calendars.isEmpty
-            ? [(id: "primary", summary: "Google Calendar")]
-            : calendars
+        // 1. Fetch user's calendar list and apply Primary-Only default on first connect
+        let allCalendars = await fetchAllGoogleCalendars(accessToken: accessToken)
+        if !allCalendars.isEmpty {
+            GoogleCalendarSelectionStore.saveCachedCalendars(allCalendars)
+            GoogleCalendarSelectionStore.initializeDefaultSelectionIfNeeded(from: allCalendars)
+        }
+
+        let selectedIDs = GoogleCalendarSelectionStore.selectedCalendarIDs
+        let targetCalendars: [GoogleCalendarInfo]
+        if allCalendars.isEmpty {
+            // Fallback strictly to primary calendar only — never shared calendars
+            targetCalendars = selectedIDs.isEmpty || selectedIDs.contains("primary")
+                ? [GoogleCalendarInfo(id: "primary", summary: "Primary Calendar", backgroundColorHex: "#38BDF8", isPrimary: true)]
+                : []
+        } else {
+            targetCalendars = allCalendars.filter { selectedIDs.contains($0.id) }
+        }
 
         var items: [FocusBlockDisplayItem] = []
 
@@ -101,19 +113,30 @@ enum GoogleSyncService {
         return items.sorted { $0.startDate < $1.startDate }
     }
 
-    private static func fetchCalendarList(accessToken: String) async -> [(id: String, summary: String)] {
+    static func fetchAllGoogleCalendars(accessToken: String) async -> [GoogleCalendarInfo] {
         guard let url = URL(string: "\(calendarBase)/users/me/calendarList?minAccessRole=reader"),
               let json = await performAuthorizedGET(url: url, accessToken: accessToken),
               let items = json["items"] as? [[String: Any]] else {
             return []
         }
 
-        return items.compactMap { item in
+        let parsed: [GoogleCalendarInfo] = items.compactMap { item in
             guard let id = item["id"] as? String else { return nil }
-            let selected = (item["selected"] as? Bool) ?? true
-            guard selected else { return nil }
-            let summary = (item["summaryOverride"] as? String) ?? (item["summary"] as? String) ?? "Google Calendar"
-            return (id: id, summary: summary)
+            let summary = ((item["summaryOverride"] as? String) ?? (item["summary"] as? String) ?? "Google Calendar")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let bgHex = (item["backgroundColor"] as? String) ?? "#38BDF8"
+            let isPrimary = (item["primary"] as? Bool) ?? false
+            return GoogleCalendarInfo(
+                id: id,
+                summary: summary.isEmpty ? "Google Calendar" : summary,
+                backgroundColorHex: bgHex,
+                isPrimary: isPrimary
+            )
+        }
+
+        return parsed.sorted { lhs, rhs in
+            if lhs.isPrimary != rhs.isPrimary { return lhs.isPrimary }
+            return lhs.summary.localizedCaseInsensitiveCompare(rhs.summary) == .orderedAscending
         }
     }
 

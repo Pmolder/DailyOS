@@ -131,17 +131,26 @@ final class AlarmEngine: ObservableObject {
 
             alarm.lastTriggeredMinuteKey = currentMinuteKey
             SharedModelContainer.shared.save()
-            triggerAlarm(alarm)
+
+            // Guided Access Gate: only auto-lock into full-screen Solar-Orange AlarmRingingView when Guided Access is ON.
+            isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+            if isGuidedAccessEnabled {
+                triggerAlarm(alarm, forcePresent: false)
+            }
             break
         }
     }
 
     // MARK: - Trigger, Stateful Penalty Controls & Completion
 
-    func triggerAlarm(_ alarm: AlarmItem) {
+    func triggerAlarm(_ alarm: AlarmItem, forcePresent: Bool = false) {
+        isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+        guard forcePresent || isGuidedAccessEnabled else { return }
+
         activeRingingAlarm = alarm
         isAlarmRinging = true
-        NotificationScheduler.shared.cancelAlarmBurstNotifications(for: alarm.id)
+        AlarmSuppressionState.shared.setMorningWakeActive(true)
+        NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: alarm.id)
         audioManager.startWakeEscalation(soundscape: alarm.soundscape)
     }
 
@@ -166,7 +175,7 @@ final class AlarmEngine: ObservableObject {
             brainGameMode: brainGame,
             reflexThresholdMs: WakeQRStorage.defaultReflexThresholdMs
         )
-        triggerAlarm(previewAlarm)
+        triggerAlarm(previewAlarm, forcePresent: true)
     }
 
     @discardableResult
@@ -178,16 +187,12 @@ final class AlarmEngine: ObservableObject {
         audioManager.startOrResumeChallengePenaltyRamp()
     }
 
-    /// Permanently stops all alarms & cancels fallback notifications upon winning Stage-1 + Stage-2
-    /// while keeping the "WAKE COMPLETE" summary card visible until the user taps "START MY DAY".
+    /// Permanently stops all alarms & clears today's delivered alerts upon winning Stage-1 + Stage-2
+    /// while preserving repeating daily calendar triggers for tomorrow.
     func finalizeWakeAudioAndNotifications() {
         HabitMetricsEngine.markWakeCompletedToday()
         if let current = activeRingingAlarm {
-            NotificationScheduler.shared.cancelAlarmBurstNotifications(for: current.id)
-            if current.repeatDays.isEmpty && current.isEnabled {
-                current.isEnabled = false
-                SharedModelContainer.shared.save()
-            }
+            NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: current.id)
         }
         audioManager.completeWakeMissionAndCelebrate()
         Task {
@@ -198,9 +203,12 @@ final class AlarmEngine: ObservableObject {
     func dismissActiveAlarm() {
         if audioManager.isWakeSirenActive {
             finalizeWakeAudioAndNotifications()
+        } else {
+            audioManager.completeWakeMissionAndCelebrate()
         }
         activeRingingAlarm = nil
         isAlarmRinging = false
+        AlarmSuppressionState.shared.setMorningWakeActive(false)
     }
 
     // MARK: - Preview Forwarding

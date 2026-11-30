@@ -98,7 +98,7 @@ struct AlarmRingingView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .interactiveDismissDisabled(true)
+        .interactiveDismissDisabled(alarmEngine.isGuidedAccessEnabled)
         .onAppear {
             configureWakeSessionOnAppear()
         }
@@ -159,16 +159,36 @@ struct AlarmRingingView: View {
                 .offset(y: -45)
 
             VStack(spacing: 20) {
-                // Top Stage Pill
-                HStack(spacing: 8) {
-                    Image(systemName: "sun.max.fill")
-                    Text("STAGE 1 OF \(totalStageCount) • PHYSICAL")
+                // Top Stage Pill (+ Clean Instant Dismiss ONLY when Guided Access is OFF so user is never trapped)
+                HStack {
+                    if !alarmEngine.isGuidedAccessEnabled {
+                        Color.clear.frame(width: 36, height: 36)
+                    }
+                    Spacer(minLength: 0)
+                    HStack(spacing: 8) {
+                        Image(systemName: "sun.max.fill")
+                        Text("STAGE 1 OF \(totalStageCount) • PHYSICAL")
+                    }
+                    .font(.caption.weight(.black))
+                    .foregroundStyle(SolarTheme.solarGold)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(SolarTheme.obsidian, in: Capsule())
+                    Spacer(minLength: 0)
+                    if !alarmEngine.isGuidedAccessEnabled {
+                        Button {
+                            restoreScreenBrightnessIfNeeded()
+                            onDismissAlarm()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(SolarTheme.obsidian.opacity(0.85), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .font(.caption.weight(.black))
-                .foregroundStyle(SolarTheme.solarGold)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(SolarTheme.obsidian, in: Capsule())
                 .padding(.top, 14)
 
                 Spacer()
@@ -315,6 +335,21 @@ struct AlarmRingingView: View {
                             lineWidth: 1
                         )
                     )
+
+                    if !alarmEngine.isGuidedAccessEnabled {
+                        Button {
+                            restoreScreenBrightnessIfNeeded()
+                            onDismissAlarm()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .frame(width: 32, height: 32)
+                                .background(SolarTheme.charcoal, in: Circle())
+                                .overlay(Circle().stroke(SolarTheme.hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
 
                 if let penaltyBannerText {

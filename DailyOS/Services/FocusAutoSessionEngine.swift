@@ -42,6 +42,30 @@ final class FocusAutoSessionEngine: ObservableObject {
         )
     }
 
+    struct ActiveTaskEscalation: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let cue: String
+        let taskNotes: String
+        let startDate: Date
+        let endDate: Date
+        let requiresPhotoProof: Bool
+        let isAudioRamping: Bool
+
+        var timeWindowLabel: String {
+            let f = DateFormatter()
+            f.calendar = ISOWeekCalendar.current
+            f.timeZone = TimeZone.current
+            f.dateFormat = "HH:mm"
+            return "\(f.string(from: startDate)) – \(f.string(from: endDate))"
+        }
+    }
+
+    private struct PendingExtra2MinReturn {
+        let escalation: ActiveTaskEscalation
+        let returnDate: Date
+    }
+
     @Published private(set) var activeSession: LiveSession? = nil
     @Published private(set) var isTrackingDeepWork: Bool = false
     @Published private(set) var remainingSeconds: Int = 45 * 60
@@ -51,10 +75,13 @@ final class FocusAutoSessionEngine: ObservableObject {
     @Published var adHocDurationMinutes: Int = 45
     @Published var adHocRequiresPhotoProof: Bool = false
     @Published var shouldPresentTimerSheet: Bool = false
+    @Published var activeTaskEscalation: ActiveTaskEscalation? = nil
 
     private var tickCancellable: AnyCancellable?
     private var unloggedActiveSecondsRemainder: Int = 0
     private var dismissedScheduledIDs: Set<String> = []
+    private var escalatedScheduledIDs: Set<String> = []
+    private var pendingExtra2MinReturns: [String: PendingExtra2MinReturn] = [:]
     private var lastAutoEvaluatedMinuteKey: String = ""
 
     private init() {
@@ -140,6 +167,13 @@ final class FocusAutoSessionEngine: ObservableObject {
     ) {
         completionOverlay = .none
         dismissedScheduledIDs.remove(taskID)
+        escalatedScheduledIDs.insert(taskID)
+        pendingExtra2MinReturns.removeValue(forKey: taskID)
+        if activeTaskEscalation?.id == taskID {
+            activeTaskEscalation = nil
+            AlarmAudioManager.shared.stopTaskEscalationRamp()
+            AlarmSuppressionState.shared.setTaskEscalationActive(false)
+        }
         FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: taskID)
 
         let isSame = activeSession?.id == taskID
@@ -333,6 +367,10 @@ final class FocusAutoSessionEngine: ObservableObject {
         activeSession = nil
         isTrackingDeepWork = false
         completionOverlay = .none
+        if let esc = activeTaskEscalation {
+            dismissTaskEscalation(esc)
+        }
+        pendingExtra2MinReturns.removeAll()
         remainingSeconds = adHocDurationMinutes * 60
         activeDeepWorkSeconds = 0
         unloggedActiveSecondsRemainder = 0
@@ -425,7 +463,96 @@ final class FocusAutoSessionEngine: ObservableObject {
         }
     }
 
-    // MARK: - Wall-Clock Auto-Start + Auto-Play Discovery (Scheduled Timed Tasks & Calendar Events)
+    // MARK: - Scheduled Task 3-Min Escalation & "Extra 2 min" Ready Buffer Controls
+
+    func presentTaskEscalation(
+        taskID: String,
+        title: String,
+        cue: String = "",
+        taskNotes: String = "",
+        startDate: Date,
+        endDate: Date,
+        requiresPhotoProof: Bool,
+        startAudioRamp: Bool = true
+    ) {
+        guard !AlarmEngine.shared.isAlarmRinging else { return }
+        escalatedScheduledIDs.insert(taskID)
+        pendingExtra2MinReturns.removeValue(forKey: taskID)
+        FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: taskID)
+
+        activeTaskEscalation = ActiveTaskEscalation(
+            id: taskID,
+            title: title,
+            cue: cue,
+            taskNotes: taskNotes,
+            startDate: startDate,
+            endDate: endDate,
+            requiresPhotoProof: requiresPhotoProof,
+            isAudioRamping: startAudioRamp
+        )
+        AlarmSuppressionState.shared.setTaskEscalationActive(true)
+        if startAudioRamp {
+            AlarmAudioManager.shared.startTaskEscalationRamp()
+        }
+    }
+
+    func startTaskFromEscalation(_ escalation: ActiveTaskEscalation) {
+        AlarmAudioManager.shared.stopTaskEscalationRamp()
+        activeTaskEscalation = nil
+        AlarmSuppressionState.shared.setTaskEscalationActive(false)
+        pendingExtra2MinReturns.removeValue(forKey: escalation.id)
+        FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: escalation.id)
+
+        focusOnScheduledBlock(
+            taskID: escalation.id,
+            title: escalation.title,
+            cue: escalation.cue,
+            taskNotes: escalation.taskNotes,
+            startDate: escalation.startDate,
+            endDate: escalation.endDate,
+            requiresPhotoProof: escalation.requiresPhotoProof,
+            autoStartTracking: true,
+            openTimerSheet: true
+        )
+    }
+
+    /// "Extra 2 min" Ready Buffer: immediately silences alarm audio, closes the screen for 2 full minutes,
+    /// and schedules an exact +2 minute return trigger (foreground auto-reopen + background/locked alert).
+    func triggerExtra2MinFromEscalation(_ escalation: ActiveTaskEscalation) {
+        AlarmAudioManager.shared.stopTaskEscalationRamp()
+        activeTaskEscalation = nil
+        AlarmSuppressionState.shared.setTaskEscalationActive(false)
+        FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: escalation.id)
+
+        let returnDate = Date().addingTimeInterval(120.0)
+        pendingExtra2MinReturns[escalation.id] = PendingExtra2MinReturn(
+            escalation: escalation,
+            returnDate: returnDate
+        )
+
+        FocusNudgeScheduler.shared.scheduleExtra2MinReturn(
+            taskID: escalation.id,
+            title: escalation.title,
+            location: escalation.cue,
+            taskNotes: escalation.taskNotes,
+            startDate: escalation.startDate,
+            endDate: escalation.endDate,
+            requiresPhotoProof: escalation.requiresPhotoProof,
+            isPhotoCheckIn: false
+        )
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func dismissTaskEscalation(_ escalation: ActiveTaskEscalation) {
+        AlarmAudioManager.shared.stopTaskEscalationRamp()
+        activeTaskEscalation = nil
+        AlarmSuppressionState.shared.setTaskEscalationActive(false)
+        dismissedScheduledIDs.insert(escalation.id)
+        pendingExtra2MinReturns.removeValue(forKey: escalation.id)
+        FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: escalation.id)
+    }
+
+    // MARK: - Wall-Clock Evaluation (Extra 2 Min Return + T+3 Min Escalation)
 
     func evaluateAutoStartSchedule() {
         FocusLiveActivityManager.shared.endStaleActivitiesIfNeeded()
@@ -441,110 +568,91 @@ final class FocusAutoSessionEngine: ObservableObject {
             FocusNudgeScheduler.shared.rescheduleUpcomingNudges(tasks: tasks, calendarBlocks: calendarBlocks)
         }
 
+        // 0. Check exact "+2 min" ready buffer foreground return triggers
+        if activeTaskEscalation == nil && !AlarmEngine.shared.isAlarmRinging && PhotoProofScheduler.shared.activeCaptureRequest == nil {
+            if let readyEntry = pendingExtra2MinReturns.values.first(where: { $0.returnDate <= now }) {
+                pendingExtra2MinReturns.removeValue(forKey: readyEntry.escalation.id)
+                if UIApplication.shared.applicationState == .active {
+                    presentTaskEscalation(
+                        taskID: readyEntry.escalation.id,
+                        title: readyEntry.escalation.title,
+                        cue: readyEntry.escalation.cue,
+                        taskNotes: readyEntry.escalation.taskNotes,
+                        startDate: readyEntry.escalation.startDate,
+                        endDate: readyEntry.escalation.endDate,
+                        requiresPhotoProof: readyEntry.escalation.requiresPhotoProof,
+                        startAudioRamp: true
+                    )
+                    return
+                }
+            }
+        }
+
         if let current = activeSession, current.endDate > now {
-            // If user opened DailyOS while this scheduled task is active, clear remaining 20s start notifications immediately
             if current.isScheduledWallClock && UIApplication.shared.applicationState == .active {
                 FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: current.id)
             }
             return
         }
 
-        // 1. Check today's incomplete timed FocusTaskItems
+        // Only auto-present the T+3 min Task Escalation screen when DailyOS is foregrounded
+        // and no other alarm or photo-proof sheet is active.
+        guard UIApplication.shared.applicationState == .active,
+              activeTaskEscalation == nil,
+              !AlarmEngine.shared.isAlarmRinging,
+              PhotoProofScheduler.shared.activeCaptureRequest == nil else {
+            return
+        }
+
+        // 1. Check today's incomplete timed FocusTaskItems at T + 3 minutes (`start + 180s`)
         for task in tasks where !task.isCompleted {
             guard let start = task.startTime else { continue }
             let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
-            guard start <= now && now < end else { continue }
+            let escalationAt = start.addingTimeInterval(180)
+            guard escalationAt <= now && now < end else { continue }
             let id = task.id.uuidString
-            guard !dismissedScheduledIDs.contains(id) else { continue }
+            guard !dismissedScheduledIDs.contains(id),
+                  !escalatedScheduledIDs.contains(id),
+                  pendingExtra2MinReturns[id] == nil else { continue }
 
-            autoLaunchScheduledSession(
-                id: id,
+            presentTaskEscalation(
+                taskID: id,
                 title: task.title,
                 cue: task.trimmedLocation.isEmpty ? task.trimmedNotes : "at \(task.trimmedLocation)",
                 taskNotes: task.notes,
                 startDate: start,
                 endDate: end,
                 requiresPhotoProof: task.requiresPhotoProof,
-                photoTaskID: id
+                startAudioRamp: true
             )
             return
         }
 
-        // 2. Check imported Google / Apple Calendar events
+        // 2. Check selected Google / Apple Calendar events at T + 3 minutes (`start + 180s`)
         let linkedIDs = Set(tasks.compactMap(\.googleCalendarEventID).filter { !$0.isEmpty })
         for block in calendarBlocks where !block.isAllDay && block.dayKey == todayKey {
             if let rID = block.remoteEventID, linkedIDs.contains(rID) { continue }
             let compKey = CalendarEventCompletionStore.eventKey(for: block)
             if CalendarEventCompletionStore.shared.isCompleted(eventKey: compKey) { continue }
-            guard block.startDate <= now && now < block.endDate else { continue }
-            guard !dismissedScheduledIDs.contains(block.id) else { continue }
+            let escalationAt = block.startDate.addingTimeInterval(180)
+            guard escalationAt <= now && now < block.endDate else { continue }
+            guard !dismissedScheduledIDs.contains(block.id),
+                  !escalatedScheduledIDs.contains(block.id),
+                  pendingExtra2MinReturns[block.id] == nil else { continue }
 
             let calProofKey = CalendarPhotoProofStore.stableKey(for: block)
             let proofEnabled = CalendarPhotoProofStore.isEnabled(forKey: calProofKey)
-            autoLaunchScheduledSession(
-                id: block.id,
+            presentTaskEscalation(
+                taskID: block.id,
                 title: block.title,
                 cue: block.trimmedLocation.isEmpty ? block.notes : "at \(block.trimmedLocation)",
                 taskNotes: block.notes,
                 startDate: block.startDate,
                 endDate: block.endDate,
                 requiresPhotoProof: proofEnabled,
-                photoTaskID: calProofKey
+                startAudioRamp: true
             )
             return
-        }
-    }
-
-    private func autoLaunchScheduledSession(
-        id: String,
-        title: String,
-        cue: String,
-        taskNotes: String,
-        startDate: Date,
-        endDate: Date,
-        requiresPhotoProof: Bool,
-        photoTaskID: String
-    ) {
-        let now = Date()
-        completionOverlay = .none
-        FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: id)
-
-        activeSession = LiveSession(
-            id: id,
-            title: title,
-            cue: cue,
-            startDate: startDate,
-            endDate: endDate,
-            isScheduledWallClock: true,
-            requiresPhotoProof: requiresPhotoProof,
-            taskNotes: taskNotes
-        )
-        editableCue = cue
-        remainingSeconds = max(0, Int(ceil(endDate.timeIntervalSince(now))))
-        activeDeepWorkSeconds = 0
-        unloggedActiveSecondsRemainder = 0
-
-        // Auto-press Play immediately so active deep work tracking begins right away!
-        isTrackingDeepWork = true
-
-        // If DailyOS is open in foreground, auto-present FocusActiveTimerSheet immediately
-        if UIApplication.shared.applicationState == .active {
-            shouldPresentTimerSheet = true
-        }
-
-        // Arm PiP immediately so swiping away pops up the minimalistic pill seamlessly
-        syncLiveActivityAndPiP(armPiP: true)
-
-        if requiresPhotoProof {
-            let minsLeft = max(5, Int(ceil(endDate.timeIntervalSince(now) / 60.0)))
-            PhotoProofScheduler.shared.scheduleProofs(
-                taskID: photoTaskID,
-                taskTitle: title,
-                taskNotes: taskNotes,
-                taskStart: now,
-                durationMinutes: minsLeft,
-                triggerInitialImmediatelyIfNow: false
-            )
         }
     }
 

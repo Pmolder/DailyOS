@@ -40,6 +40,8 @@ final class FocusAccountabilityManager: ObservableObject {
     @Published var appleCalendarSyncEnabled: Bool = false
     @Published private(set) var availableAppleCalendars: [CalendarFilterOption] = []
     @Published var trackedAppleCalendarIDs: Set<String> = []
+    @Published private(set) var availableGoogleCalendars: [GoogleCalendarInfo] = GoogleCalendarSelectionStore.loadCachedCalendars()
+    @Published private(set) var selectedGoogleCalendarIDs: Set<String> = GoogleCalendarSelectionStore.selectedCalendarIDs
     @Published private(set) var isSyncingGoogle: Bool = false
     @Published private(set) var lastGoogleSyncMessage: String?
 
@@ -122,6 +124,8 @@ final class FocusAccountabilityManager: ObservableObject {
     func resetAfterFactoryReset() {
         appleCalendarSyncEnabled = false
         trackedAppleCalendarIDs = []
+        availableGoogleCalendars = []
+        selectedGoogleCalendarIDs = []
         cachedGoogleBlocks = []
         upcomingBlocks = []
         activeFocusBlock = nil
@@ -188,12 +192,49 @@ final class FocusAccountabilityManager: ObservableObject {
 
     // MARK: - Google Calendar & Google Tasks Sync
 
+    func refreshGoogleCalendars() async {
+        let auth = GoogleAuthService.shared
+        guard auth.isConnected, let token = await auth.getValidAccessToken() else {
+            availableGoogleCalendars = GoogleCalendarSelectionStore.loadCachedCalendars()
+            selectedGoogleCalendarIDs = GoogleCalendarSelectionStore.selectedCalendarIDs
+            return
+        }
+        let fetched = await GoogleSyncService.fetchAllGoogleCalendars(accessToken: token)
+        if !fetched.isEmpty {
+            GoogleCalendarSelectionStore.saveCachedCalendars(fetched)
+            GoogleCalendarSelectionStore.initializeDefaultSelectionIfNeeded(from: fetched)
+            availableGoogleCalendars = fetched
+            selectedGoogleCalendarIDs = GoogleCalendarSelectionStore.selectedCalendarIDs
+        }
+    }
+
+    func toggleGoogleCalendar(_ calendarID: String) {
+        let next = !GoogleCalendarSelectionStore.isSelected(calendarID)
+        GoogleCalendarSelectionStore.setSelected(next, calendarID: calendarID)
+        selectedGoogleCalendarIDs = GoogleCalendarSelectionStore.selectedCalendarIDs
+
+        // Immediately purge any cached events belonging to deselected calendars for instant UI feedback
+        let activeIDs = selectedGoogleCalendarIDs
+        cachedGoogleBlocks.removeAll { block in
+            guard block.source == .googleCalendar else { return false }
+            return !activeIDs.contains { calID in block.id.hasPrefix("gcal_\(calID)_") }
+        }
+        refreshScheduleLocally()
+
+        Task {
+            await syncAllSources()
+            FocusAutoSessionEngine.shared.evaluateAutoStartSchedule()
+        }
+    }
+
     func syncAllSources() async {
         refreshScheduleLocally()
 
         let auth = GoogleAuthService.shared
         guard auth.isConnected, (auth.syncGoogleCalendarEnabled || auth.syncGoogleTasksEnabled) else {
             cachedGoogleBlocks = []
+            availableGoogleCalendars = GoogleCalendarSelectionStore.loadCachedCalendars()
+            selectedGoogleCalendarIDs = GoogleCalendarSelectionStore.selectedCalendarIDs
             refreshScheduleLocally()
             return
         }
@@ -211,6 +252,8 @@ final class FocusAccountabilityManager: ObservableObject {
         if auth.syncGoogleCalendarEnabled {
             let calEvents = await GoogleSyncService.fetchUpcomingCalendarEvents(accessToken: accessToken, daysAhead: 14)
             fetched.append(contentsOf: calEvents)
+            availableGoogleCalendars = GoogleCalendarSelectionStore.loadCachedCalendars()
+            selectedGoogleCalendarIDs = GoogleCalendarSelectionStore.selectedCalendarIDs
         }
 
         if auth.syncGoogleTasksEnabled {
@@ -398,32 +441,27 @@ final class FocusAccountabilityManager: ObservableObject {
     }
 
     private func evaluateActiveBlock(at now: Date) {
-        let ongoing = upcomingBlocks.first(where: { $0.isOngoing(at: now) })
+        // Strictly opt-in ONLY: never auto-trigger photo-proof alarms for calendar events where Photo Proof is OFF!
+        let ongoing = upcomingBlocks.first(where: { block in
+            guard block.isOngoing(at: now) else { return false }
+            let compKey = CalendarEventCompletionStore.eventKey(for: block)
+            if CalendarEventCompletionStore.shared.isCompleted(eventKey: compKey) { return false }
+            let proofKey = CalendarPhotoProofStore.stableKey(for: block)
+            return CalendarPhotoProofStore.isEnabled(forKey: proofKey)
+        })
 
         if ongoing?.id != trackedActiveBlockID {
             trackedActiveBlockID = ongoing?.id
             activeFocusBlock = ongoing
 
             if let block = ongoing {
-                // New active task started at T+0: Initial proof required within first 5 minutes (T+0 to T+5 min)!
+                // Opted-in calendar event active: track voluntary check-in status (managed cleanly by PhotoProofScheduler)
                 completedCheckInsForCurrentBlock = 0
                 isCurrentBlockCleared = false
                 alarmTriggeredForCurrentDeadline = false
-
-                let initialDeadline = block.startDate.addingTimeInterval(5 * 60)
-                nextCheckInDeadline = initialDeadline
-
-                if initialDeadline > now {
-                    NotificationScheduler.shared.scheduleUpcomingCheckInDeadlineCascade(
-                        deadlineDate: initialDeadline,
-                        taskID: block.id,
-                        taskTitle: block.title,
-                        taskNotes: block.notes,
-                        taskSource: block.source.badgeTitle
-                    )
-                }
+                nextCheckInDeadline = nil
+                checkInPhaseLabel = "Photo check-in armed"
             } else {
-                // Only clear deadline tracking if there is no unresolved persisted alarm
                 if !hasPersistedActiveTaskAlarm {
                     resetBlockCheckInTracking()
                 }

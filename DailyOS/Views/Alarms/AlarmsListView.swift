@@ -32,12 +32,22 @@ struct AlarmsListView: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 16) {
-                        // 1. Top Header Bar
+                        // 1. Top Header Bar (Tiny silent 8pt Guided Access status dot — zero banner boxes)
                         HStack(alignment: .center, spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Alarms")
-                                    .font(.system(size: 32, weight: .bold, design: .rounded))
-                                    .foregroundStyle(Color.white)
+                                HStack(spacing: 8) {
+                                    Text("Alarms")
+                                        .font(.system(size: 32, weight: .bold, design: .rounded))
+                                        .foregroundStyle(Color.white)
+
+                                    Circle()
+                                        .fill(alarmEngine.isGuidedAccessEnabled ? DailyOSTheme.emerald : Color.white.opacity(0.22))
+                                        .frame(width: 8, height: 8)
+                                        .shadow(
+                                            color: alarmEngine.isGuidedAccessEnabled ? DailyOSTheme.emerald.opacity(0.7) : .clear,
+                                            radius: 4
+                                        )
+                                }
                                 Text(formattedTodaySubtitle)
                                     .font(.system(size: 13, weight: .medium, design: .rounded))
                                     .foregroundStyle(DailyOSTheme.eyebrow)
@@ -51,13 +61,10 @@ struct AlarmsListView: View {
                         }
                         .padding(.top, 6)
 
-                        // 2. Guided Access Anti-Cheat Status Pill
-                        GuidedAccessBannerView(isLocked: alarmEngine.isGuidedAccessEnabled)
-
-                        // 3. Solar Wake Engine Overnight Status Card
+                        // 2. Solar Wake Engine Status Card
                         solarEngineStatusCard
 
-                        // 4. Wake Alarms Feed (100% Empty on First Launch)
+                        // 3. Wake Alarms Feed (100% Empty on First Launch)
                         VStack(alignment: .leading, spacing: 12) {
                             Text("WAKE ALARMS")
                                 .eyebrowStyle()
@@ -81,7 +88,7 @@ struct AlarmsListView: View {
                                             editingAlarm = alarm
                                         },
                                         onTestRing: {
-                                            alarmEngine.triggerAlarm(alarm)
+                                            alarmEngine.triggerAlarm(alarm, forcePresent: true)
                                         },
                                         onDelete: {
                                             deleteAlarm(alarm)
@@ -125,43 +132,25 @@ struct AlarmsListView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(audioManager.isSilentKeepAliveRunning
-                         ? "Solar Wake Engine Armed"
-                         : "Solar Wake Engine Standby")
+                         ? "Solar Wake Armed"
+                         : "Solar Wake Standby")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                         .foregroundStyle(Color.white)
 
-                    Text(audioManager.isSilentKeepAliveRunning
-                         ? "Silent keep-alive active • Max brightness wake ready"
-                         : "Enable an alarm to arm overnight audio & idle lock")
-                        .font(.system(size: 12, weight: .medium, design: .rounded))
-                        .foregroundStyle(DailyOSTheme.eyebrow)
+                    if let nextDate = alarmEngine.nextScheduledAlarmDate {
+                        Text(nextDate.formatted(date: .abbreviated, time: .shortened))
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(DailyOSTheme.solarAccent)
+                    }
                 }
                 Spacer(minLength: 0)
             }
 
             HStack(spacing: 8) {
-                curveBadge("0–30s", "Vib Only 0%", DailyOSTheme.skyGlow)
-                curveBadge("30–60s", "HW 1→15%", DailyOSTheme.solarAccent)
-                curveBadge("60–90s", "HW 15→50%", Color(hex: "#FF6B6B"))
-            }
-
-            if let nextDate = alarmEngine.nextScheduledAlarmDate {
-                Divider().overlay(DailyOSTheme.hairline)
-                HStack {
-                    Label(
-                        "Next Wake: \(nextDate.formatted(date: .abbreviated, time: .shortened))",
-                        systemImage: "bell.and.waves.left.and.right"
-                    )
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(DailyOSTheme.solarAccent)
-
-                    Spacer()
-
-                    Text("\(notificationScheduler.pendingAlarmBurstCount) burst alerts")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(DailyOSTheme.eyebrow)
-                }
+                curveBadge("0–30s", "Vib", DailyOSTheme.skyGlow)
+                curveBadge("30–60s", "1→15%", DailyOSTheme.solarAccent)
+                curveBadge("60–90s", "15→50%", Color(hex: "#FF6B6B"))
             }
         }
         .padding(16)
@@ -183,15 +172,9 @@ struct AlarmsListView: View {
             Text("No Wake Alarms")
                 .font(.system(size: 17, weight: .bold, design: .rounded))
                 .foregroundStyle(Color.white)
-
-            Text("Tap + to create a wake alarm with Daily Random physical missions and Stage-2 brain games.")
-                .font(.system(size: 13, weight: .medium, design: .rounded))
-                .foregroundStyle(DailyOSTheme.eyebrow)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 10)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 30)
+        .padding(.vertical, 28)
         .padding(.horizontal, 18)
         .ambientCard(cornerRadius: 22)
     }
@@ -220,37 +203,6 @@ struct AlarmsListView: View {
         modelContext.delete(alarm)
         SharedModelContainer.shared.save()
         alarmEngine.syncWithAlarms()
-    }
-}
-
-// MARK: - Guided Access Status Pill Banner
-
-private struct GuidedAccessBannerView: View {
-    let isLocked: Bool
-
-    private var accent: Color {
-        isLocked ? DailyOSTheme.emerald : Color(hex: "#FF6B6B")
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: isLocked ? "lock.shield.fill" : "exclamationmark.shield.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(accent)
-
-            Text(isLocked
-                 ? "GUIDED ACCESS: LOCKED"
-                 : "GUIDED ACCESS: OFF — TRIPLE-CLICK SIDE BUTTON BEFORE SLEEP")
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-                .tracking(0.5)
-                .foregroundStyle(accent)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .ambientCard(accent: accent, cornerRadius: 16, washOpacity: 0.12)
     }
 }
 

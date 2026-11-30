@@ -16,10 +16,11 @@ struct SettingsView: View {
     @ObservedObject private var focusManager = FocusAccountabilityManager.shared
     @ObservedObject private var googleAuth = GoogleAuthService.shared
 
-    // Daily Notification Studio, Weekly Recap & Apple Calendar Filter
+    // Daily Notification Studio, Weekly Recap & Calendar Filters
     @State private var showingNotificationStudio: Bool = false
     @State private var showingWeeklyRecap: Bool = false
     @State private var showingAppleCalendarFilter: Bool = false
+    @State private var showingGoogleCalendarPicker: Bool = false
 
     // Smart Focus Photo Proof Timing Settings
     @AppStorage(PhotoProofSettings.initialMinutesKey) private var initialPhotoMinutes: Int = 2
@@ -71,15 +72,10 @@ struct SettingsView: View {
                 ScrollView(showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 18) {
                         // Top Header
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Settings")
-                                .font(.system(size: 32, weight: .bold, design: .rounded))
-                                .foregroundStyle(Color.white)
-                            Text("Notifications, Sources, Backup & Controls")
-                                .font(.system(size: 13, weight: .medium, design: .rounded))
-                                .foregroundStyle(DailyOSTheme.eyebrow)
-                        }
-                        .padding(.top, 6)
+                        Text("Settings")
+                            .font(.system(size: 32, weight: .bold, design: .rounded))
+                            .foregroundStyle(Color.white)
+                            .padding(.top, 6)
 
                         if let resetSuccessBanner {
                             HStack(spacing: 10) {
@@ -154,6 +150,9 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showingAppleCalendarFilter) {
                 AppleCalendarFilterSheet()
+            }
+            .sheet(isPresented: $showingGoogleCalendarPicker) {
+                GoogleCalendarPickerSheet()
             }
             .alert("Reset Whole App?", isPresented: $showingResetConfirmationStep1) {
                 Button("Cancel", role: .cancel) {}
@@ -436,14 +435,9 @@ struct SettingsView: View {
             } label: {
                 HStack(spacing: 12) {
                     iconBadge("sun.max.fill", color: DailyOSTheme.solarAccent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Preview Solar-Orange Wake Screen")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
-                            .foregroundStyle(DailyOSTheme.solarAccent)
-                        Text("Tests Stage-1 physical mission + Stage-2 brain game")
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
-                            .foregroundStyle(DailyOSTheme.eyebrow)
-                    }
+                    Text("Preview Solar-Orange Wake Screen")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundStyle(DailyOSTheme.solarAccent)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 12, weight: .bold))
@@ -507,14 +501,9 @@ struct SettingsView: View {
 
             HStack(spacing: 12) {
                 iconBadge("g.circle.fill", color: DailyOSTheme.skyGlow)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Google Calendar & Tasks")
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.white)
-                    Text("Direct OAuth 2.0 + PKCE")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(DailyOSTheme.eyebrow)
-                }
+                Text("Google Calendar & Tasks")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Color.white)
                 Spacer()
                 Text(googleAuth.isConnected ? "Connected" : "Not Connected")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
@@ -591,6 +580,7 @@ struct SettingsView: View {
 
                     Button {
                         googleAuth.signOut()
+                        GoogleCalendarSelectionStore.clearAll()
                         Task { await focusManager.syncAllSources() }
                     } label: {
                         Text("Disconnect")
@@ -641,6 +631,27 @@ struct SettingsView: View {
             .font(.system(size: 14, weight: .medium, design: .rounded))
             .foregroundStyle(Color.white)
             .tint(DailyOSTheme.skyGlow)
+
+            if googleAuth.isConnected && googleAuth.syncGoogleCalendarEnabled {
+                Button {
+                    showingGoogleCalendarPicker = true
+                } label: {
+                    HStack {
+                        Label(
+                            "Google Calendars (\(max(1, focusManager.selectedGoogleCalendarIDs.count)) selected)",
+                            systemImage: "calendar.badge.checkmark"
+                        )
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(DailyOSTheme.skyGlow)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(DailyOSTheme.eyebrow)
+                    }
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+            }
 
             Toggle("Sync Google Tasks (v1)", isOn: Binding(
                 get: { googleAuth.syncGoogleTasksEnabled },
@@ -698,14 +709,9 @@ struct SettingsView: View {
 
             HStack(spacing: 12) {
                 iconBadge("sparkles", color: DailyOSTheme.emerald)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Focus Photo Proof Key")
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.white)
-                    Text("Stored securely in iOS Keychain")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(DailyOSTheme.eyebrow)
-                }
+                Text("Focus Photo Proof Key")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Color.white)
                 Spacer()
             }
 
@@ -796,14 +802,9 @@ struct SettingsView: View {
 
             HStack(spacing: 12) {
                 iconBadge("externaldrive.badge.checkmark", color: Color(hex: "#A78BFA"))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Alarms, Habits, Logs & Focus Tasks")
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.white)
-                    Text("Instant JSON export & restore")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(DailyOSTheme.eyebrow)
-                }
+                Text("Alarms, Habits, Logs & Focus Tasks")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Color.white)
                 Spacer()
             }
 
@@ -958,14 +959,9 @@ struct SettingsView: View {
             } label: {
                 HStack(spacing: 12) {
                     iconBadge("trash.fill", color: Color(hex: "#FF6B6B"))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Reset Whole App")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
-                            .foregroundStyle(Color(hex: "#FF6B6B"))
-                        Text("Erase all habits, logs, alarms, focus blocks & accounts")
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
-                            .foregroundStyle(DailyOSTheme.eyebrow)
-                    }
+                    Text("Reset Whole App")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color(hex: "#FF6B6B"))
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.system(size: 12, weight: .bold))
@@ -1008,8 +1004,8 @@ struct SettingsView: View {
     }
 
     private var installedVersionDisplay: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.5.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "22"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "23"
         return "v\(short) (Build \(build))"
     }
 

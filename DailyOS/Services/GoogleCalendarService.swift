@@ -1,5 +1,80 @@
 import Foundation
 
+// MARK: - Google Calendar List Metadata & Selection Store (Primary Only by Default)
+
+struct GoogleCalendarInfo: Identifiable, Codable, Hashable {
+    let id: String
+    let summary: String
+    let backgroundColorHex: String
+    let isPrimary: Bool
+}
+
+enum GoogleCalendarSelectionStore {
+    private static let selectedIDsKey = "com.patrik.dailyos.selectedGoogleCalendarIDs"
+    private static let initializedKey = "com.patrik.dailyos.googleCalendarSelectionInitialized"
+    private static let cachedCalendarsKey = "com.patrik.dailyos.cachedGoogleCalendars"
+
+    static var selectedCalendarIDs: Set<String> {
+        get {
+            let stored = UserDefaults.standard.stringArray(forKey: selectedIDsKey) ?? []
+            return Set(stored)
+        }
+        set {
+            UserDefaults.standard.set(Array(newValue), forKey: selectedIDsKey)
+            UserDefaults.standard.set(true, forKey: initializedKey)
+        }
+    }
+
+    static var hasInitializedSelection: Bool {
+        UserDefaults.standard.bool(forKey: initializedKey)
+    }
+
+    /// On first connect, automatically selects ONLY the user's primary calendar (`isPrimary == true` / `"primary"`).
+    /// All shared calendars from other people default strictly to OFF (`false`).
+    static func initializeDefaultSelectionIfNeeded(from calendars: [GoogleCalendarInfo]) {
+        guard !hasInitializedSelection else { return }
+        if let primary = calendars.first(where: \.isPrimary) {
+            selectedCalendarIDs = [primary.id]
+        } else {
+            selectedCalendarIDs = ["primary"]
+        }
+    }
+
+    static func isSelected(_ calendarID: String) -> Bool {
+        selectedCalendarIDs.contains(calendarID)
+    }
+
+    static func setSelected(_ selected: Bool, calendarID: String) {
+        var current = selectedCalendarIDs
+        if selected {
+            current.insert(calendarID)
+        } else {
+            current.remove(calendarID)
+        }
+        selectedCalendarIDs = current
+    }
+
+    static func saveCachedCalendars(_ calendars: [GoogleCalendarInfo]) {
+        if let data = try? JSONEncoder().encode(calendars) {
+            UserDefaults.standard.set(data, forKey: cachedCalendarsKey)
+        }
+    }
+
+    static func loadCachedCalendars() -> [GoogleCalendarInfo] {
+        guard let data = UserDefaults.standard.data(forKey: cachedCalendarsKey),
+              let decoded = try? JSONDecoder().decode([GoogleCalendarInfo].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    static func clearAll() {
+        UserDefaults.standard.removeObject(forKey: selectedIDsKey)
+        UserDefaults.standard.removeObject(forKey: initializedKey)
+        UserDefaults.standard.removeObject(forKey: cachedCalendarsKey)
+    }
+}
+
 /// Seamless Two-Way Google Calendar REST client (`POST`, `PATCH`, `DELETE`) for mirroring
 /// DailyOS `FocusTaskItem`s onto the user's `primary` Google Calendar with graceful 403 detection.
 enum GoogleCalendarService {

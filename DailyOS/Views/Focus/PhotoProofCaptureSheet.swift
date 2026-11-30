@@ -2,8 +2,11 @@ import SwiftUI
 import Combine
 import UIKit
 
-/// Midnight Obsidian live camera spot-check sheet with 30s glowing countdown ring,
-/// rhythmic 1.5s haptic buzz (with mute-buzz toggle), and Gemini 3.5 Flash-Lite verification.
+/// Midnight Obsidian live camera check-in sheet (v4.6.0):
+/// - Clean subtle top-right `×` escape button (stops audio/haptics and closes cleanly — never traps user)
+/// - Tactile `Extra 2 min` ready buffer pill (silences audio/haptics, closes for 2 full min, schedules exact +2m return)
+/// - No Gemini API key = immediately accepts ANY picture locally (`Verified ✓`, dismisses within 0.55s)
+/// - Offline / network error = gracefully accepts locally so user can never get soft-locked
 struct PhotoProofCaptureSheet: View {
     let request: ActivePhotoProofRequest
 
@@ -44,28 +47,28 @@ struct PhotoProofCaptureSheet: View {
             DailyOSTheme.canvas.ignoresSafeArea()
 
             VStack(spacing: 16) {
-                // Top Bar: Countdown Ring + Task Header + Mute Buzz Toggle
-                HStack(spacing: 12) {
-                    // Glowing Circular Countdown Ring
+                // Top Bar: Countdown Ring + Task Title + Mute Buzz + Subtle Escape Close (`×`)
+                HStack(spacing: 10) {
                     ZStack {
                         Circle()
                             .stroke(Color.white.opacity(0.09), lineWidth: 3.5)
-                            .frame(width: 52, height: 52)
+                            .frame(width: 48, height: 48)
                         Circle()
                             .trim(from: 0, to: ringProgress)
                             .stroke(countdownAccent, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
                             .rotationEffect(.degrees(-90))
-                            .frame(width: 52, height: 52)
+                            .frame(width: 48, height: 48)
                             .shadow(color: countdownAccent.opacity(0.55), radius: 6)
                             .animation(.linear(duration: 0.9), value: ringProgress)
                         Text("\(remainingSeconds)s")
-                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
                             .monospacedDigit()
+                            .contentTransition(.numericText())
                             .foregroundStyle(countdownAccent)
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(request.isInitialCheck ? "INITIAL PHOTO PROOF" : "SPOT-CHECK PHOTO PROOF")
+                        Text("PHOTO CHECK-IN")
                             .eyebrowStyle()
                         Text(request.taskTitle)
                             .font(.system(size: 17, weight: .bold, design: .rounded))
@@ -73,31 +76,41 @@ struct PhotoProofCaptureSheet: View {
                             .lineLimit(1)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
-                    // Mute Buzz Button so user can steady their shot
                     FrostedCircleButton(
                         icon: isBuzzMuted ? "bell.slash.fill" : "bell.and.waves.left.and.right",
-                        size: 38,
+                        size: 36,
                         tint: isBuzzMuted ? DailyOSTheme.eyebrow : countdownAccent
                     ) {
                         isBuzzMuted.toggle()
+                    }
+
+                    // Always-available subtle escape hatch so camera sheet can NEVER soft-lock
+                    FrostedCircleButton(
+                        icon: "xmark",
+                        size: 36,
+                        tint: DailyOSTheme.eyebrow
+                    ) {
+                        isBuzzMuted = true
+                        cameraVM.stopSession()
+                        scheduler.markMissedAndDismiss(request)
                     }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 14)
 
-                // Feedback Status Banner
+                // Concise Feedback Banner
                 if let statusFeedback {
                     HStack(spacing: 8) {
                         if isSubmitting {
                             ProgressView().tint(DailyOSTheme.skyGlow)
                         } else {
-                            Image(systemName: statusIsVerified ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            Image(systemName: statusIsVerified ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                 .foregroundStyle(statusIsVerified ? DailyOSTheme.emerald : Color(hex: "#FF6B6B"))
                         }
                         Text(statusFeedback)
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .foregroundStyle(statusIsVerified ? DailyOSTheme.emerald : (statusIsError ? Color(hex: "#FF6B6B") : Color.white))
                         Spacer(minLength: 0)
                     }
@@ -116,7 +129,7 @@ struct PhotoProofCaptureSheet: View {
                         Image(uiImage: captured)
                             .resizable()
                             .scaledToFill()
-                            .frame(maxWidth: .infinity, maxHeight: 420)
+                            .frame(maxWidth: .infinity, maxHeight: 410)
                             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -124,21 +137,52 @@ struct PhotoProofCaptureSheet: View {
                             )
                     } else {
                         CameraPreviewView(session: cameraVM.captureSession)
-                            .frame(maxWidth: .infinity, maxHeight: 420)
+                            .frame(maxWidth: .infinity, maxHeight: 410)
                             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .stroke(countdownAccent.opacity(0.7), lineWidth: 2)
+                                    .stroke(countdownAccent.opacity(0.65), lineWidth: 2)
                             )
+                    }
+
+                    if statusIsVerified {
+                        Circle()
+                            .fill(DailyOSTheme.emerald.opacity(0.22))
+                            .frame(width: 92, height: 92)
+                            .overlay(Circle().stroke(DailyOSTheme.emerald, lineWidth: 3))
+                            .overlay(
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 40, weight: .black))
+                                    .foregroundStyle(DailyOSTheme.emerald)
+                            )
+                            .transition(.scale(scale: 0.7).combined(with: .opacity))
                     }
                 }
                 .padding(.horizontal, 18)
 
-                Text("Live camera only • Snap a clear shot showing your task in progress.")
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
-                    .foregroundStyle(DailyOSTheme.eyebrow)
-
                 Spacer(minLength: 0)
+
+                // Tactile "Extra 2 min" Ready Buffer Pill (Tasks ONLY)
+                if !statusIsVerified && !isSubmitting {
+                    Button {
+                        isBuzzMuted = true
+                        cameraVM.stopSession()
+                        scheduler.triggerExtra2Min(for: request)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("Extra 2 min")
+                                .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                        }
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .padding(.horizontal, 18)
+                        .frame(height: 38)
+                        .background(DailyOSTheme.buttonSurface, in: Capsule())
+                        .overlay(Capsule().stroke(DailyOSTheme.buttonStroke, lineWidth: 1))
+                    }
+                    .buttonStyle(MidnightPressButtonStyle())
+                }
 
                 // Bottom Action Controls
                 if let captured = cameraVM.capturedImage {
@@ -156,8 +200,8 @@ struct PhotoProofCaptureSheet: View {
                                 .background(DailyOSTheme.buttonSurface, in: Capsule())
                                 .overlay(Capsule().stroke(DailyOSTheme.buttonStroke, lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isSubmitting)
+                        .buttonStyle(MidnightPressButtonStyle())
+                        .disabled(isSubmitting || statusIsVerified)
 
                         Button {
                             submitPhoto(captured)
@@ -166,9 +210,9 @@ struct PhotoProofCaptureSheet: View {
                                 if isSubmitting {
                                     ProgressView().tint(.black)
                                 } else {
-                                    Image(systemName: "sparkles")
+                                    Image(systemName: "checkmark")
                                 }
-                                Text(isSubmitting ? "Verifying..." : "Verify Proof")
+                                Text(isSubmitting ? "Checking..." : "Confirm")
                                     .font(.system(size: 15, weight: .bold, design: .rounded))
                             }
                             .foregroundStyle(Color.black)
@@ -176,14 +220,15 @@ struct PhotoProofCaptureSheet: View {
                             .padding(.vertical, 15)
                             .background(DailyOSTheme.emerald, in: Capsule())
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isSubmitting)
+                        .buttonStyle(MidnightPressButtonStyle())
+                        .disabled(isSubmitting || statusIsVerified)
                     }
                     .padding(.horizontal, 18)
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 22)
                 } else {
                     HStack(spacing: 36) {
                         Button {
+                            isBuzzMuted = true
                             cameraVM.stopSession()
                             scheduler.markMissedAndDismiss(request)
                         } label: {
@@ -193,7 +238,7 @@ struct PhotoProofCaptureSheet: View {
                                 .frame(width: 52, height: 52)
                                 .background(DailyOSTheme.buttonSurface, in: Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MidnightPressButtonStyle())
 
                         // Large Tactile Shutter Button
                         Button {
@@ -212,19 +257,18 @@ struct PhotoProofCaptureSheet: View {
                                     .foregroundStyle(Color.black)
                             }
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MidnightPressButtonStyle())
                         .disabled(cameraVM.isCapturing)
 
                         FrostedCircleButton(icon: "arrow.triangle.2.circlepath.camera", size: 52) {
                             cameraVM.switchCamera()
                         }
                     }
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 22)
                 }
             }
         }
         .preferredColorScheme(.dark)
-        .interactiveDismissDisabled(true)
         .onAppear {
             cameraVM.checkPermissionAndStart()
             fireHapticBuzz()
@@ -257,23 +301,15 @@ struct PhotoProofCaptureSheet: View {
     private func submitPhoto(_ image: UIImage) {
         let savedKey = KeychainService.loadGeminiAPIKey().trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Works 100% locally with zero blocking when no Gemini API key is configured
+        // No Gemini API key = immediately accept ANY picture locally within 0.55s (never calls network, never rejects!)
         if savedKey.isEmpty {
-            isSubmitting = false
-            statusIsVerified = true
-            statusIsError = false
-            statusFeedback = "Photo Proof Saved — Add a free Gemini key in Settings for AI verification."
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            cameraVM.stopSession()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
-                scheduler.markVerifiedAndDismiss(request)
-            }
+            acceptPhotoLocallyAndDismiss(message: "Verified ✓")
             return
         }
 
         isSubmitting = true
         statusIsError = false
-        statusFeedback = "Verifying live photo..."
+        statusFeedback = "Verifying..."
 
         Task {
             let result = await GeminiVisionService.verifyFocusPhoto(
@@ -284,24 +320,8 @@ struct PhotoProofCaptureSheet: View {
 
             await MainActor.run {
                 isSubmitting = false
-                if result.verified {
-                    statusIsVerified = true
-                    statusIsError = false
-                    statusFeedback = "Verified — \(result.reason)"
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
-                    cameraVM.stopSession()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                        scheduler.markVerifiedAndDismiss(request)
-                    }
-                } else if result.noAPIKeyConfigured {
-                    statusIsVerified = true
-                    statusIsError = false
-                    statusFeedback = "Photo Proof Saved — Add a free Gemini key in Settings for AI verification."
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
-                    cameraVM.stopSession()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
-                        scheduler.markVerifiedAndDismiss(request)
-                    }
+                if result.verified || result.noAPIKeyConfigured || result.usedOfflineFallback {
+                    acceptPhotoLocallyAndDismiss(message: "Verified ✓")
                 } else {
                     statusIsError = true
                     statusFeedback = result.reason
@@ -309,6 +329,22 @@ struct PhotoProofCaptureSheet: View {
                     cameraVM.retakePhoto()
                 }
             }
+        }
+    }
+
+    private func acceptPhotoLocallyAndDismiss(message: String) {
+        isBuzzMuted = true
+        isSubmitting = false
+        withAnimation(ProMotionSpring.pop) {
+            statusIsVerified = true
+        }
+        statusIsError = false
+        statusFeedback = message
+        AlarmAudioManager.shared.stopTaskEscalationRamp()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        cameraVM.stopSession()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            scheduler.markVerifiedAndDismiss(request)
         }
     }
 }

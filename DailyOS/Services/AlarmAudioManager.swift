@@ -74,6 +74,7 @@ final class AlarmAudioManager: ObservableObject {
     private var focusMonitorTimer: Timer?
     private var focusHapticTimer: Timer?
     private var focusStartDate: Date?
+    private var focusWarningMaxVolume: Float = 0.22
 
     private var previewStopWorkItem: DispatchWorkItem?
 
@@ -515,6 +516,7 @@ final class AlarmAudioManager: ObservableObject {
 
         let startVol: Float = evasionPenalty ? 0.00 : 0.01
         let duration: TimeInterval = evasionPenalty ? 10.0 : 120.0
+        focusWarningMaxVolume = 0.22
         focusWarningVolumeFraction = startVol
 
         setIdleTimerDisabled(true)
@@ -525,6 +527,34 @@ final class AlarmAudioManager: ObservableObject {
         )
         volumeController.startRamp(from: startVol, to: 0.22, duration: duration)
         startFocusWarningTimers()
+    }
+
+    /// Starts the scheduled Task 3-Min Escalation audio ramp: 1% → 50% hardware volume smoothly over 30 seconds.
+    func startTaskEscalationRamp() {
+        guard !isWakeSirenActive else { return }
+        stopPreview()
+        stopSilentKeepAlive(reEnableIdleTimer: false)
+
+        isFocusWarningActive = true
+        isFocusWarningPaused = false
+        isFocusEvasionPenalty = false
+        focusStartDate = Date()
+        focusWarningElapsedSeconds = 0
+        focusWarningMaxVolume = 0.50
+        focusWarningVolumeFraction = 0.01
+
+        setIdleTimerDisabled(true)
+        activateOverridePlaybackSession()
+        startFocusAudioPlayer(
+            initialGain: SystemVolumeController.logarithmicPlayerGain(normalizedProgress: 0.02, maxGain: 0.85)
+        )
+        volumeController.startRamp(from: 0.01, to: 0.50, duration: 30.0)
+        startFocusWarningTimers()
+    }
+
+    /// Immediately silences the Task 3-Min Escalation ramp (e.g., on Start, Extra 2 min, or Dismiss).
+    func stopTaskEscalationRamp() {
+        stopFocusWarning()
     }
 
     func pauseFocusWarningForPhotoProof() {
@@ -596,12 +626,13 @@ final class AlarmAudioManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.isFocusWarningActive, !self.isFocusWarningPaused, let start = self.focusStartDate else { return }
                 self.focusWarningElapsedSeconds = Date().timeIntervalSince(start)
-                let currentTarget = min(0.22, self.volumeController.targetHardwareVolume)
+                let maxCap = max(0.05, self.focusWarningMaxVolume)
+                let currentTarget = min(maxCap, self.volumeController.targetHardwareVolume)
                 self.focusWarningVolumeFraction = currentTarget
-                let progress = min(1.0, max(0.0, currentTarget / 0.22))
+                let progress = min(1.0, max(0.0, currentTarget / maxCap))
                 self.focusWarningPlayer?.volume = SystemVolumeController.logarithmicPlayerGain(
                     normalizedProgress: progress,
-                    maxGain: 0.75
+                    maxGain: maxCap >= 0.45 ? 0.85 : 0.75
                 )
             }
         }
