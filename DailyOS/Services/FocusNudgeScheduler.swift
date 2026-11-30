@@ -439,7 +439,12 @@ final class FocusNudgeScheduler {
             return true
         }
 
-        // Calm T+0..2m or -5m tap -> cancel remaining nudges & 3-min escalation, open timer directly
+        // Pre-start -5m heads-up tapped before actual startDate: never start early and keep T+0m start nudge armed
+        if Date() < startDate {
+            return true
+        }
+
+        // Calm T+0..2m tap -> cancel remaining nudges & 3-min escalation, open timer directly
         acknowledgeAndClear(taskID: taskID)
         FocusAutoSessionEngine.shared.focusOnScheduledBlock(
             taskID: taskID,

@@ -236,62 +236,25 @@ final class NotificationScheduler: ObservableObject {
         }.count
         let toRemove = existing
             .map(\.identifier)
-            .filter { id in !preservedPrefixes.contains { id.hasPrefix($0) } }
-        center.removePendingNotificationRequests(withIdentifiers: toRemove)
+            .filter { id in !preservedPrefixes.contains { id.hasPrefix($0) } || id.hasPrefix("bedtime_lockin_") }
+        if !toRemove.isEmpty {
+            center.removePendingNotificationRequests(withIdentifiers: toRemove)
+        }
+        // Explicitly purge any legacy delivered bedtime/wind-down notifications from prior builds
+        center.getDeliveredNotifications { [weak self] delivered in
+            let legacyBedtimeIDs = delivered
+                .map(\.request.identifier)
+                .filter { $0.hasPrefix("bedtime_lockin_") }
+            if !legacyBedtimeIDs.isEmpty {
+                self?.center.removeDeliveredNotifications(withIdentifiers: legacyBedtimeIDs)
+            }
+        }
 
         let now = Date()
         var totalScheduled = preservedCount
         var alarmBurstScheduled = 0
         var habitScheduled = 0
         var summaries: [QueuedNotificationSummary] = []
-
-        // 0. Automatic Sleep-Cycle Wind-Down Bedtime Reminders for Enabled Alarms
-        for alarm in alarms where alarm.isEnabled && alarm.bedtimeReminderEnabled {
-            let bed = alarm.bedtimeSchedule()
-            let content = UNMutableNotificationContent()
-            content.title = "Wind-down • \(alarm.formattedTime) wake"
-            content.body = "Lights out by \(bed.lightsOutText) (\(alarm.sleepCycleCount) cycles)."
-            content.sound = .default
-            content.interruptionLevel = .timeSensitive
-            content.userInfo = [
-                "type": "bedtime_lockin",
-                "alarmID": alarm.id.uuidString
-            ]
-
-            let activeDays = alarm.repeatDays
-            if activeDays.isEmpty || activeDays.count == 7 {
-                guard totalScheduled < Self.maxPendingLimit else { break }
-                var comps = DateComponents()
-                comps.calendar = ISOWeekCalendar.current
-                comps.hour = bed.windDownHour
-                comps.minute = bed.windDownMinute
-                let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
-                let req = UNNotificationRequest(identifier: "bedtime_lockin_\(alarm.id.uuidString)_all", content: content, trigger: trigger)
-                if (try? await center.add(req)) != nil {
-                    totalScheduled += 1
-                }
-            } else {
-                for wakeWeekday in activeDays.sorted() {
-                    guard totalScheduled < Self.maxPendingLimit else { break }
-                    let targetWeekday: Int
-                    if bed.fallsOnPreviousDay {
-                        targetWeekday = (wakeWeekday == 1) ? 7 : (wakeWeekday - 1)
-                    } else {
-                        targetWeekday = wakeWeekday
-                    }
-                    var comps = DateComponents()
-                    comps.calendar = ISOWeekCalendar.current
-                    comps.weekday = targetWeekday
-                    comps.hour = bed.windDownHour
-                    comps.minute = bed.windDownMinute
-                    let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
-                    let req = UNNotificationRequest(identifier: "bedtime_lockin_\(alarm.id.uuidString)_w\(targetWeekday)", content: content, trigger: trigger)
-                    if (try? await center.add(req)) != nil {
-                        totalScheduled += 1
-                    }
-                }
-            }
-        }
 
         // 1. Native Repeating Daily / Weekday Wake-Up Alarms (+0s, +30s, +60s Time-Sensitive Bursts)
         // Uses UNCalendarNotificationTrigger(..., repeats: true) so alarms NEVER silently drop off after a few days!

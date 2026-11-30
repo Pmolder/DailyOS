@@ -28,7 +28,7 @@ jobs:
         id: meta
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
-          VERSION="4.6.0"
+          VERSION="4.6.1"
           BUILD_NUM="${{ github.run_number }}"
           IPA_NAME="DailyOS-v${VERSION}-b${BUILD_NUM}-${SHORT_SHA}.ipa"
           ARTIFACT_NAME="DailyOS-v${VERSION}-b${BUILD_NUM}-${SHORT_SHA}"
@@ -109,7 +109,7 @@ jobs:
           fi
           echo "OK: DailyOS and DailyOSWidgets versions match (${APP_SHORT} b${APP_VER})"
 
-          echo "=== Verifying v4.6 Symbols in Mach-O Binary (UTF-8 & UTF-16LE, Case-Insensitive) ==="
+          echo "=== Verifying v4.6.1 Symbols in Mach-O Binary (UTF-8 & UTF-16LE, Case-Insensitive) ==="
           python3 - <<'EOF'
           from pathlib import Path
           import sys
@@ -136,7 +136,6 @@ jobs:
               "gemini-3.5-flash-lite",
               "TURN ALARM OFF & START DAY",
               "Drink a full glass of water",
-              "SLEEP CYCLES & BEDTIME",
               "STAGE 3 • MORNING ACTIVATION",
               "Photo check-in armed",
               "MORNING SPOTLIGHT",
@@ -150,11 +149,12 @@ jobs:
               "Post picture now!",
               "Your task has started",
               "TRIPLE-CLICK SIDE BUTTON BEFORE SLEEP",
+              "Bedtime Lock-In Reminder",
           ]
 
           for item in required:
               if not has_string(item):
-                  print(f"ERROR: Missing expected v4.6 string in binary: {item}")
+                  print(f"ERROR: Missing expected v4.6.1 string in binary: {item}")
                   sys.exit(1)
               print(f"OK (found): {item}")
 

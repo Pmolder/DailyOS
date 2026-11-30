@@ -68,10 +68,11 @@ struct RoutineChecklistSheet: View {
 
         let totalMins = Int(nextMatch.date.timeIntervalSince(now) / 60.0)
         guard totalMins >= 30 && totalMins <= 18 * 60 else { return nil }
+        let fullCycles = totalMins / 90
         let hours = totalMins / 60
         let mins = totalMins % 60
-        let durationText = mins == 0 ? "\(hours)h" : "\(hours)h \(mins)m"
-        return "\(nextMatch.alarm.formattedTime) wake • ~\(durationText) sleep"
+        let durationText = mins == 0 ? "\(hours)h" : (mins == 30 ? "\(hours).5h" : "\(hours)h \(mins)m")
+        return "\(nextMatch.alarm.formattedTime) wake • \(fullCycles) cycles (\(durationText))"
     }
 
     var body: some View {

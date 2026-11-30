@@ -28,12 +28,6 @@ struct AlarmEditorView: View {
     @State private var selectedBrainGame: BrainGameMode = .random
     @State private var reflexThresholdMs: Int = WakeQRStorage.defaultReflexThresholdMs
 
-    // Sleep-Cycle Bedtime Planner
-    @State private var sleepCycleCount: Int = 5
-    @State private var windDownMinutes: Int = 15
-    @State private var bedtimeReminderEnabled: Bool = true
-    @Namespace private var sleepCycleNamespace
-
     // Stage-3 Morning Activation Checklist
     @State private var stage3Enabled: Bool = true
     @State private var stage3TimeLimitSeconds: Int = 120
@@ -42,20 +36,67 @@ struct AlarmEditorView: View {
 
     private let stepPresets: [Int] = [200, 500, 1000, 2000]
     private let timeLimitMinutePresets: [Int] = [2, 5, 10, 15, 20]
-    private let windDownPresets: [Int] = [10, 15, 20, 30]
     private let stage3LimitPresets: [(label: String, seconds: Int)] = [
         ("1m", 60), ("2m", 120), ("3m", 180), ("5m", 300)
     ]
 
-    private var liveBedtimePreview: (windDownText: String, lightsOutText: String) {
+    private struct AutoSleepCycleRow: Identifiable {
+        let cycles: Int
+        let hoursLabel: String
+        let bedtimeText: String
+        let isOptimal: Bool
+        var id: Int { cycles }
+    }
+
+    private var selectedWakeHourMinute: (hour: Int, minute: Int) {
         let comps = ISOWeekCalendar.current.dateComponents([.hour, .minute], from: selectedTime)
-        let bed = AlarmItem.computeBedtime(
-            wakeHour: comps.hour ?? 7,
-            wakeMinute: comps.minute ?? 0,
-            cycles: sleepCycleCount,
-            windDownMinutes: windDownMinutes
-        )
-        return (bed.windDownText, bed.lightsOutText)
+        return (comps.hour ?? 7, comps.minute ?? 0)
+    }
+
+    private var automaticSleepCycleRows: [AutoSleepCycleRow] {
+        let wake = selectedWakeHourMinute
+        return [6, 5, 4].map { cycles in
+            let totalWakeMins = wake.hour * 60 + wake.minute
+            let bedMins = ((totalWakeMins - cycles * 90) % 1440 + 1440) % 1440
+            let h = bedMins / 60
+            let m = bedMins % 60
+            return AutoSleepCycleRow(
+                cycles: cycles,
+                hoursLabel: AlarmItem.sleepDurationText(forCycles: cycles),
+                bedtimeText: String(format: "%02d:%02d", h, m),
+                isOptimal: cycles == 5
+            )
+        }
+    }
+
+    private var sleepNowReadout: String {
+        let cal = ISOWeekCalendar.current
+        let now = Date()
+        let wake = selectedWakeHourMinute
+        var comps = cal.dateComponents([.year, .month, .day], from: now)
+        comps.hour = wake.hour
+        comps.minute = wake.minute
+        comps.second = 0
+
+        var nextWake = cal.date(from: comps) ?? now.addingTimeInterval(8 * 3600)
+        if nextWake <= now {
+            nextWake = cal.date(byAdding: .day, value: 1, to: nextWake) ?? nextWake.addingTimeInterval(86400)
+        }
+
+        let totalMins = max(0, Int(nextWake.timeIntervalSince(now) / 60.0))
+        let fullCycles = totalMins / 90
+        let hrs = totalMins / 60
+        let mins = totalMins % 60
+        let durText: String
+        if mins == 0 {
+            durText = "\(hrs)h"
+        } else if mins == 30 {
+            durText = "\(hrs).5h"
+        } else {
+            durText = "\(hrs)h \(mins)m"
+        }
+        let cycleWord = fullCycles == 1 ? "cycle" : "cycles"
+        return "Sleep now → \(fullCycles) \(cycleWord) (\(durText))"
     }
 
     private var totalStepsLimitSeconds: Int {
@@ -103,106 +144,59 @@ struct AlarmEditorView: View {
                             .ambientCard(accent: DailyOSTheme.indigoGlow, cornerRadius: 22, washOpacity: 0.08)
                         }
 
-                        // 1b. SLEEP CYCLES & BEDTIME PLANNER
+                        // 1b. AUTOMATIC SLEEP CYCLES (Read-Only 90-Minute Readout)
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("SLEEP CYCLES & BEDTIME")
+                            Text("SLEEP CYCLES")
                                 .eyebrowStyle()
 
-                            VStack(alignment: .leading, spacing: 14) {
-                                // Live Reverse-Engineered Bedtime Display
-                                HStack(spacing: 12) {
-                                    Image(systemName: "moon.stars.fill")
-                                        .font(.system(size: 18, weight: .semibold))
-                                        .foregroundStyle(DailyOSTheme.indigoGlow)
-                                        .frame(width: 40, height: 40)
-                                        .background(DailyOSTheme.indigoGlow.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("OPTIMAL BEDTIME TARGET")
-                                            .eyebrowStyle()
-                                        HStack(spacing: 6) {
-                                            Text("Wind-Down \(liveBedtimePreview.windDownText)")
-                                                .contentTransition(.numericText())
-                                            Text("•")
-                                                .foregroundStyle(DailyOSTheme.eyebrow)
-                                            Text("Lights Out \(liveBedtimePreview.lightsOutText)")
-                                                .contentTransition(.numericText())
-                                        }
-                                        .font(.system(size: 14, weight: .bold, design: .rounded))
-                                        .monospacedDigit()
-                                        .foregroundStyle(Color.white)
-                                        .animation(ProMotionSpring.glide, value: liveBedtimePreview.windDownText)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-
-                                // 4 / 5 / 6 Sleep Cycles Matched-Geometry Selector
-                                HStack(spacing: 4) {
-                                    ForEach([4, 5, 6], id: \.self) { count in
-                                        let active = sleepCycleCount == count
-                                        Button {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            withAnimation(ProMotionSpring.glide) {
-                                                sleepCycleCount = count
-                                            }
-                                        } label: {
-                                            VStack(spacing: 1) {
-                                                Text("\(count) cycles")
-                                                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                                                Text(AlarmItem.sleepDurationText(forCycles: count))
-                                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                                                    .monospacedDigit()
-                                            }
-                                            .foregroundStyle(active ? Color.black : Color.white.opacity(0.8))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 9)
-                                            .background {
-                                                if active {
-                                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                        .fill(DailyOSTheme.indigoGlow)
-                                                        .matchedGeometryEffect(id: "sleepCyclePill", in: sleepCycleNamespace)
-                                                }
-                                            }
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(4)
-                                .background(DailyOSTheme.inputSurface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(DailyOSTheme.hairline, lineWidth: 1))
-
-                                // Wind-Down Fall-Asleep Buffer Chips
+                            VStack(alignment: .leading, spacing: 12) {
                                 HStack(spacing: 8) {
-                                    Text("Wind-Down")
-                                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                                        .foregroundStyle(Color.white.opacity(0.85))
-                                    Spacer()
-                                    ForEach(windDownPresets, id: \.self) { mins in
-                                        let selected = windDownMinutes == mins
-                                        Button {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                            windDownMinutes = mins
-                                        } label: {
-                                            Text("\(mins)m")
-                                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                    ForEach(automaticSleepCycleRows) { row in
+                                        VStack(spacing: 4) {
+                                            Text(row.bedtimeText)
+                                                .font(.system(size: 18, weight: .bold, design: .rounded))
                                                 .monospacedDigit()
-                                                .foregroundStyle(selected ? Color.black : Color.white.opacity(0.8))
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 6)
-                                                .background(selected ? DailyOSTheme.skyGlow : DailyOSTheme.inputSurface, in: Capsule())
+                                                .contentTransition(.numericText())
+                                                .foregroundStyle(row.isOptimal ? DailyOSTheme.indigoGlow : Color.white)
+
+                                            Text("\(row.cycles) cycles • \(row.hoursLabel)")
+                                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                                .monospacedDigit()
+                                                .foregroundStyle(row.isOptimal ? DailyOSTheme.periwinkle : DailyOSTheme.eyebrow)
                                         }
-                                        .buttonStyle(MidnightPressButtonStyle())
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(
+                                            row.isOptimal ? DailyOSTheme.indigoGlow.opacity(0.16) : DailyOSTheme.inputSurface,
+                                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .stroke(
+                                                    row.isOptimal ? DailyOSTheme.indigoGlow.opacity(0.55) : DailyOSTheme.hairline,
+                                                    lineWidth: 1
+                                                )
+                                        )
                                     }
                                 }
+                                .animation(ProMotionSpring.glide, value: selectedTime)
 
                                 Divider().overlay(DailyOSTheme.hairline)
 
-                                Toggle("Bedtime Lock-In Reminder", isOn: $bedtimeReminderEnabled)
-                                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(Color.white)
-                                    .tint(DailyOSTheme.indigoGlow)
+                                HStack(spacing: 8) {
+                                    Image(systemName: "moon.stars.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(DailyOSTheme.indigoGlow)
+                                    Text(sleepNowReadout)
+                                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                        .monospacedDigit()
+                                        .contentTransition(.numericText())
+                                        .foregroundStyle(Color.white.opacity(0.9))
+                                        .animation(ProMotionSpring.glide, value: sleepNowReadout)
+                                    Spacer(minLength: 0)
+                                }
                             }
-                            .padding(16)
+                            .padding(14)
                             .ambientCard(accent: DailyOSTheme.indigoGlow, cornerRadius: 20, washOpacity: 0.08)
                         }
 
@@ -810,9 +804,6 @@ struct AlarmEditorView: View {
             qrGraceSeconds = max(20, min(180, alarm.qrGraceSeconds))
             selectedBrainGame = alarm.brainGameMode
             reflexThresholdMs = max(180, min(350, alarm.reflexThresholdMs))
-            sleepCycleCount = max(4, min(6, alarm.sleepCycleCount))
-            windDownMinutes = alarm.windDownMinutes
-            bedtimeReminderEnabled = alarm.bedtimeReminderEnabled
             stage3Enabled = alarm.stage3Enabled
             stage3TimeLimitSeconds = alarm.stage3TimeLimitSeconds
             stage3ChecklistItems = alarm.stage3ChecklistItems
@@ -832,9 +823,6 @@ struct AlarmEditorView: View {
             stepsLimitExtraSeconds = 0
             qrGraceSeconds = 60
             reflexThresholdMs = WakeQRStorage.defaultReflexThresholdMs
-            sleepCycleCount = 5
-            windDownMinutes = 15
-            bedtimeReminderEnabled = true
             stage3Enabled = true
             stage3TimeLimitSeconds = 120
             stage3ChecklistItems = AlarmItem.defaultStage3ChecklistItems
@@ -863,9 +851,7 @@ struct AlarmEditorView: View {
             alarm.qrGraceSeconds = qrGraceSeconds
             alarm.brainGameMode = selectedBrainGame
             alarm.reflexThresholdMs = reflexThresholdMs
-            alarm.sleepCycleCount = sleepCycleCount
-            alarm.windDownMinutes = windDownMinutes
-            alarm.bedtimeReminderEnabled = bedtimeReminderEnabled
+            alarm.bedtimeReminderEnabled = false
             alarm.stage3Enabled = stage3Enabled
             alarm.stage3TimeLimitSeconds = stage3TimeLimitSeconds
             alarm.stage3ChecklistItems = stage3ChecklistItems
@@ -887,9 +873,7 @@ struct AlarmEditorView: View {
                 qrGraceSeconds: qrGraceSeconds,
                 brainGameMode: selectedBrainGame,
                 reflexThresholdMs: reflexThresholdMs,
-                sleepCycleCount: sleepCycleCount,
-                windDownMinutes: windDownMinutes,
-                bedtimeReminderEnabled: bedtimeReminderEnabled,
+                bedtimeReminderEnabled: false,
                 stage3Enabled: stage3Enabled,
                 stage3TimeLimitSeconds: stage3TimeLimitSeconds,
                 stage3ChecklistItems: stage3ChecklistItems

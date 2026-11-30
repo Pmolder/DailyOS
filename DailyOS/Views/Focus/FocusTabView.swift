@@ -302,7 +302,14 @@ struct FocusTabView: View {
                             switch entry {
                             case .task(let task):
                                 let _ = photoProofScheduler.logRevision
+                                let _ = sessionEngine.remainingSeconds
+                                let now = Date()
                                 let isLive = sessionEngine.activeSession?.id == task.id.uuidString
+                                let isInActiveWindow: Bool = {
+                                    guard let start = task.startTime else { return false }
+                                    let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
+                                    return start <= now && now < end
+                                }()
                                 FocusTaskCardRow(
                                     task: task,
                                     isLiveNow: isLive,
@@ -312,7 +319,10 @@ struct FocusTabView: View {
                                     onTapCard: {
                                         if isLive {
                                             sessionEngine.shouldPresentTimerSheet = true
+                                        } else if isInActiveWindow && !task.isCompleted {
+                                            launchTimer(for: task)
                                         } else {
+                                            // Future (now < startDate) or past (now >= endDate): NEVER launch timer early; open editor
                                             editingTask = task
                                         }
                                     },
@@ -322,8 +332,10 @@ struct FocusTabView: View {
                                 .staggeredEntrance(index: idx)
                                 .transition(.dailyCardSpring)
                                 .contextMenu {
-                                    Button { launchTimer(for: task) } label: {
-                                        Label("Start Now", systemImage: "play.fill")
+                                    if isInActiveWindow && !task.isCompleted {
+                                        Button { launchTimer(for: task) } label: {
+                                            Label("Open Live Timer", systemImage: "play.fill")
+                                        }
                                     }
                                     Button { editingTask = task } label: {
                                         Label("Edit Task", systemImage: "pencil")
@@ -339,11 +351,14 @@ struct FocusTabView: View {
                             case .synced(let block):
                                 let _ = photoProofScheduler.logRevision
                                 let _ = calendarCompletions.revision
+                                let _ = sessionEngine.remainingSeconds
+                                let now = Date()
                                 let calKey = CalendarPhotoProofStore.stableKey(for: block)
                                 let completionKey = CalendarEventCompletionStore.eventKey(for: block)
                                 let isOptedIn = CalendarPhotoProofStore.isEnabled(forKey: calKey)
                                 let isDone = calendarCompletions.isCompleted(eventKey: completionKey)
                                 let isLiveBlock = sessionEngine.activeSession?.id == block.id || focusManager.activeFocusBlock?.id == block.id
+                                let isBlockInActiveWindow = block.startDate <= now && now < block.endDate
 
                                 SyncedFocusBlockRow(
                                     block: block,
@@ -357,9 +372,10 @@ struct FocusTabView: View {
                                     onTapCard: {
                                         if isLiveBlock {
                                             sessionEngine.shouldPresentTimerSheet = true
-                                        } else if !isDone {
+                                        } else if isBlockInActiveWindow && !isDone {
                                             launchTimer(for: block, calKey: calKey, isOptedIn: isOptedIn)
                                         }
+                                        // Future (now < startDate) or past (now >= endDate) imported calendar events stay read-only!
                                     },
                                     onTogglePhotoProof: {
                                         toggleCalendarPhotoProof(for: block, key: calKey, currentlyEnabled: isOptedIn)
@@ -368,10 +384,12 @@ struct FocusTabView: View {
                                 .staggeredEntrance(index: idx)
                                 .transition(.dailyCardSpring)
                                 .contextMenu {
-                                    Button {
-                                        launchTimer(for: block, calKey: calKey, isOptedIn: isOptedIn)
-                                    } label: {
-                                        Label("Start Focus", systemImage: "play.fill")
+                                    if isBlockInActiveWindow && !isDone {
+                                        Button {
+                                            launchTimer(for: block, calKey: calKey, isOptedIn: isOptedIn)
+                                        } label: {
+                                            Label("Open Live Timer", systemImage: "play.fill")
+                                        }
                                     }
                                     if let manualID = block.manualBlockID {
                                         Button(role: .destructive) {
@@ -854,6 +872,12 @@ struct FocusTabView: View {
     // MARK: - Task Actions
 
     private func toggleTaskCompletion(_ task: FocusTaskItem) {
+        // Hard Guard: prevent checking off a scheduled timed task before its endDate has actually arrived
+        if !task.isCompleted, let start = task.startTime {
+            let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
+            guard Date() >= end else { return }
+        }
+
         withAnimation(ProMotionSpring.glide) {
             task.isCompleted.toggle()
         }
@@ -874,6 +898,12 @@ struct FocusTabView: View {
     }
 
     private func toggleSyncedBlockCompletion(_ block: FocusBlockDisplayItem, calKey: String, completionKey: String) {
+        let currentlyDone = calendarCompletions.isCompleted(eventKey: completionKey)
+        // Hard Guard: prevent checking off a future or in-progress scheduled calendar block before endDate
+        if !currentlyDone && Date() < block.endDate {
+            return
+        }
+
         let nowDone = calendarCompletions.toggle(eventKey: completionKey, dayKey: block.dayKey)
         if nowDone {
             PhotoProofScheduler.shared.cancelProofs(for: calKey)
@@ -983,29 +1013,31 @@ struct FocusTabView: View {
     }
 
     private func launchTimer(for task: FocusTaskItem) {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let cue = task.trimmedLocation.isEmpty ? task.trimmedNotes : "at \(task.trimmedLocation)"
         let taskID = task.id.uuidString
         let now = Date()
 
+        // Scheduled timed tasks (`startTime != nil`) may ONLY start inside their actual [start, end) window!
         if let start = task.startTime {
             let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
-            if end > now {
-                sessionEngine.focusOnScheduledBlock(
-                    taskID: taskID,
-                    title: task.title,
-                    cue: cue,
-                    taskNotes: task.notes,
-                    startDate: start,
-                    endDate: end,
-                    requiresPhotoProof: task.requiresPhotoProof,
-                    autoStartTracking: true,
-                    openTimerSheet: true
-                )
-                return
-            }
+            guard start <= now && now < end else { return }
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            sessionEngine.focusOnScheduledBlock(
+                taskID: taskID,
+                title: task.title,
+                cue: cue,
+                taskNotes: task.notes,
+                startDate: start,
+                endDate: end,
+                requiresPhotoProof: task.requiresPhotoProof,
+                autoStartTracking: true,
+                openTimerSheet: true
+            )
+            return
         }
 
+        // Anytime tasks (`startTime == nil`) remain freely startable right now
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         sessionEngine.startAdHocSession(
             title: task.title,
             minutes: task.durationMinutes,
@@ -1018,34 +1050,23 @@ struct FocusTabView: View {
     }
 
     private func launchTimer(for block: FocusBlockDisplayItem, calKey: String, isOptedIn: Bool) {
+        let now = Date()
+        // Scheduled Calendar blocks may ONLY open during their actual [startDate, endDate) window!
+        guard block.startDate <= now && now < block.endDate else { return }
+
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let cue = block.trimmedLocation.isEmpty ? block.notes : "at \(block.trimmedLocation)"
-        let now = Date()
-
-        if block.endDate > now {
-            sessionEngine.focusOnScheduledBlock(
-                taskID: block.id,
-                title: block.title,
-                cue: cue,
-                taskNotes: block.notes,
-                startDate: block.startDate,
-                endDate: block.endDate,
-                requiresPhotoProof: isOptedIn,
-                autoStartTracking: true,
-                openTimerSheet: true
-            )
-        } else {
-            let mins = max(15, Int(round(block.durationMinutes)))
-            sessionEngine.startAdHocSession(
-                title: block.title,
-                minutes: mins,
-                cue: cue,
-                taskID: block.id,
-                requiresPhotoProof: isOptedIn,
-                taskNotes: block.notes
-            )
-            sessionEngine.shouldPresentTimerSheet = true
-        }
+        sessionEngine.focusOnScheduledBlock(
+            taskID: block.id,
+            title: block.title,
+            cue: cue,
+            taskNotes: block.notes,
+            startDate: block.startDate,
+            endDate: block.endDate,
+            requiresPhotoProof: isOptedIn,
+            autoStartTracking: true,
+            openTimerSheet: true
+        )
     }
 
     private func shiftWeek(by weeks: Int) {
@@ -1138,6 +1159,14 @@ private struct FocusTaskCardRow: View {
         return end < Date()
     }
 
+    /// Scheduled timed tasks (`startTime != nil`) lock their 1-tap checkbox until `now >= endDate`.
+    /// Anytime tasks (`startTime == nil`) remain 1-tap checkable anytime.
+    private var isCheckboxLocked: Bool {
+        guard !task.isCompleted, let start = task.startTime else { return false }
+        let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
+        return Date() < end
+    }
+
     private var timelineAccent: Color {
         if task.isCompleted { return DailyOSTheme.emerald }
         if isLiveNow { return DailyOSTheme.emerald }
@@ -1152,22 +1181,25 @@ private struct FocusTaskCardRow: View {
                 .fill(timelineAccent.opacity(task.isCompleted ? 0.50 : 0.95))
                 .frame(width: isMissed ? 3.5 : 3, height: 40)
 
-            // 1-Tap Completion Check Circle with Visible 8-Spark Burst & Pop Bounce
+            // 1-Tap Completion Check Circle (Locked until endDate on timed tasks; unlocked anytime on Anytime tasks)
             Button {
+                guard !isCheckboxLocked else { return }
                 if !task.isCompleted { burstTrigger += 1 }
                 onToggleComplete()
             } label: {
                 ZStack {
                     CheckInBurstEffect(trigger: burstTrigger, color: DailyOSTheme.emerald)
                     Circle()
-                        .fill(task.isCompleted ? DailyOSTheme.emerald : Color.clear)
+                        .fill(task.isCompleted ? DailyOSTheme.emerald : (isCheckboxLocked ? Color.white.opacity(0.04) : Color.clear))
                         .frame(width: 26, height: 26)
                         .overlay(
                             Circle()
                                 .stroke(
                                     task.isCompleted
                                         ? DailyOSTheme.emerald
-                                        : (isMissed ? Self.missedRed.opacity(0.65) : Color.white.opacity(0.28)),
+                                        : (isCheckboxLocked
+                                           ? Color.white.opacity(0.14)
+                                           : (isMissed ? Self.missedRed.opacity(0.65) : Color.white.opacity(0.28))),
                                     lineWidth: 2
                                 )
                         )
@@ -1175,11 +1207,16 @@ private struct FocusTaskCardRow: View {
                         Image(systemName: "checkmark")
                             .font(.system(size: 12, weight: .black))
                             .foregroundStyle(DailyOSTheme.canvas)
+                    } else if isCheckboxLocked {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.26))
                     }
                 }
                 .checkPopBounce(trigger: burstTrigger)
             }
             .buttonStyle(MidnightPressButtonStyle())
+            .disabled(isCheckboxLocked)
 
             // Center: Bold Title + Time/Duration Pill + Optional Location + Proof Status
             Button(action: onTapCard) {
@@ -1362,6 +1399,11 @@ private struct SyncedFocusBlockRow: View {
         !isCompleted && !isCurrent && block.endDate < Date()
     }
 
+    /// Scheduled Calendar blocks lock their checkbox until `now >= block.endDate`.
+    private var isCheckboxLocked: Bool {
+        !isCompleted && Date() < block.endDate
+    }
+
     private var sourceColor: Color {
         if isMissed { return Self.missedRed }
         switch block.source {
@@ -1388,20 +1430,23 @@ private struct SyncedFocusBlockRow: View {
                 .frame(width: isMissed ? 3.5 : 3, height: 40)
 
             Button {
+                guard !isCheckboxLocked else { return }
                 if !isCompleted { burstTrigger += 1 }
                 onToggleComplete()
             } label: {
                 ZStack {
                     CheckInBurstEffect(trigger: burstTrigger, color: DailyOSTheme.emerald)
                     Circle()
-                        .fill(isCompleted ? DailyOSTheme.emerald : Color.clear)
+                        .fill(isCompleted ? DailyOSTheme.emerald : (isCheckboxLocked ? Color.white.opacity(0.04) : Color.clear))
                         .frame(width: 26, height: 26)
                         .overlay(
                             Circle()
                                 .stroke(
                                     isCompleted
                                         ? DailyOSTheme.emerald
-                                        : (isMissed ? Self.missedRed.opacity(0.65) : Color.white.opacity(0.28)),
+                                        : (isCheckboxLocked
+                                           ? Color.white.opacity(0.14)
+                                           : (isMissed ? Self.missedRed.opacity(0.65) : Color.white.opacity(0.28))),
                                     lineWidth: 2
                                 )
                         )
@@ -1409,11 +1454,16 @@ private struct SyncedFocusBlockRow: View {
                         Image(systemName: "checkmark")
                             .font(.system(size: 12, weight: .black))
                             .foregroundStyle(DailyOSTheme.canvas)
+                    } else if isCheckboxLocked {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.26))
                     }
                 }
                 .checkPopBounce(trigger: burstTrigger)
             }
             .buttonStyle(MidnightPressButtonStyle())
+            .disabled(isCheckboxLocked)
 
             Button(action: onTapCard) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -1583,33 +1633,37 @@ struct FocusActiveTimerSheet: View {
 
                 Spacer()
 
-                // Main Centerpiece: "Good Job!" + Active/Total Worked + Next Up OR Glowing Elapsed-of-Total Ring
+                // Main Centerpiece: Honest End-of-Block Summary OR Glowing Elapsed-of-Total Ring
                 switch sessionEngine.completionOverlay {
                 case .completed(let workedMins, let totalMins, let completedTitle, let nextUp):
+                    let didTrackWork = workedMins > 0
+                    let summaryTint = didTrackWork ? DailyOSTheme.emerald : DailyOSTheme.eyebrow
                     VStack(spacing: 18) {
                         ZStack {
-                            OrganicBreathingAura(color: DailyOSTheme.emerald, diameter: 250)
+                            OrganicBreathingAura(color: summaryTint, diameter: 250)
                             Circle()
-                                .fill(DailyOSTheme.emerald.opacity(0.18))
+                                .fill(summaryTint.opacity(0.18))
                                 .frame(width: 112, height: 112)
-                                .overlay(Circle().stroke(DailyOSTheme.emerald, lineWidth: 3))
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 46, weight: .black))
+                                .overlay(Circle().stroke(summaryTint, lineWidth: 3))
+                            Image(systemName: didTrackWork ? "checkmark" : "clock")
+                                .font(.system(size: 44, weight: .black))
                                 .symbolEffect(.bounce.up, value: celebrationBounceTrigger)
-                                .foregroundStyle(DailyOSTheme.emerald)
+                                .foregroundStyle(summaryTint)
                         }
 
                         VStack(spacing: 6) {
-                            Text("Good Job!")
+                            Text(didTrackWork ? "Good Job!" : "Session Ended")
                                 .font(.system(size: 30, weight: .black, design: .rounded))
                                 .foregroundStyle(Color.white)
 
-                            Text("\(workedMins) / \(totalMins) min worked")
+                            Text(didTrackWork
+                                 ? "\(workedMins) / \(totalMins) min worked"
+                                 : "0 / \(totalMins) min tracked")
                                 .font(.system(size: 17, weight: .bold, design: .rounded))
                                 .monospacedDigit()
-                                .foregroundStyle(DailyOSTheme.emerald)
+                                .foregroundStyle(summaryTint)
 
-                            Text("Completed \(completedTitle)")
+                            Text(didTrackWork ? "Completed \(completedTitle)" : completedTitle)
                                 .font(.system(size: 14, weight: .medium, design: .rounded))
                                 .foregroundStyle(DailyOSTheme.eyebrow)
                                 .multilineTextAlignment(.center)
@@ -1644,9 +1698,10 @@ struct FocusActiveTimerSheet: View {
                         } label: {
                             Text("Close")
                                 .font(.system(size: 16, weight: .bold, design: .rounded))
-                                .foregroundStyle(Color.black)
+                                .foregroundStyle(didTrackWork ? Color.black : Color.white)
                                 .frame(width: 180, height: 48)
-                                .background(DailyOSTheme.emerald, in: Capsule())
+                                .background(didTrackWork ? DailyOSTheme.emerald : DailyOSTheme.buttonSurface, in: Capsule())
+                                .overlay(Capsule().stroke(didTrackWork ? Color.clear : DailyOSTheme.buttonStroke, lineWidth: 1))
                         }
                         .buttonStyle(MidnightPressButtonStyle())
                         .padding(.top, 8)
@@ -1802,38 +1857,55 @@ struct FocusActiveTimerSheet: View {
 
                 Spacer()
 
-                // Clean Bottom Controls (Single Checkmark "Done" Pill + Symmetrical 2-Button Row: End & Pause/Resume)
+                // Clean Bottom Controls: Done Locked Until End Time + Pause/Resume (End ONLY on Anytime/Quick Deep Work)
                 if sessionEngine.completionOverlay == .none {
                     VStack(spacing: 18) {
                         if sessionEngine.hasLiveSession {
+                            let isDoneUnlocked = sessionEngine.canCompleteActiveSession
                             Button {
+                                guard isDoneUnlocked else { return }
                                 withAnimation(ProMotionSpring.pop) {
                                     sessionEngine.completeActiveTaskAndCelebrate()
                                 }
                             } label: {
                                 HStack(spacing: 8) {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 16, weight: .bold))
-                                    Text("Done")
-                                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                                    Image(systemName: isDoneUnlocked ? "checkmark" : "lock.fill")
+                                        .font(.system(size: isDoneUnlocked ? 16 : 13, weight: .bold))
+                                    Text(isDoneUnlocked ? "Done" : sessionEngine.formattedLockedRemainingLabel)
+                                        .font(.system(size: isDoneUnlocked ? 17 : 14, weight: .bold, design: .rounded))
+                                        .monospacedDigit()
+                                        .contentTransition(.numericText())
                                 }
-                                .foregroundStyle(Color.black)
-                                .frame(width: 210, height: 52)
-                                .background(DailyOSTheme.emerald, in: Capsule())
-                                .shadow(color: DailyOSTheme.emerald.opacity(0.38), radius: 14)
+                                .foregroundStyle(isDoneUnlocked ? Color.black : DailyOSTheme.eyebrow)
+                                .frame(width: 224, height: 52)
+                                .background(
+                                    isDoneUnlocked ? DailyOSTheme.emerald : DailyOSTheme.inputSurface,
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().stroke(
+                                        isDoneUnlocked ? Color.clear : DailyOSTheme.hairline,
+                                        lineWidth: 1
+                                    )
+                                )
+                                .shadow(color: isDoneUnlocked ? DailyOSTheme.emerald.opacity(0.38) : .clear, radius: 14)
                             }
                             .buttonStyle(MidnightPressButtonStyle())
+                            .disabled(!isDoneUnlocked)
 
                             HStack(spacing: 44) {
-                                VStack(spacing: 8) {
-                                    FrostedCircleButton(icon: "xmark", size: 58, tint: DailyOSTheme.eyebrow) {
-                                        sessionEngine.endCurrentSession(markDismissedIfScheduled: true)
-                                        sessionEngine.shouldPresentTimerSheet = false
-                                        dismiss()
+                                // Only Quick Deep Work / Anytime sessions allow cancelling early (without marking Done or showing Good Job!)
+                                if !sessionEngine.isScheduledWallClockSession {
+                                    VStack(spacing: 8) {
+                                        FrostedCircleButton(icon: "xmark", size: 58, tint: DailyOSTheme.eyebrow) {
+                                            sessionEngine.endCurrentSession(markDismissedIfScheduled: false)
+                                            sessionEngine.shouldPresentTimerSheet = false
+                                            dismiss()
+                                        }
+                                        Text("End")
+                                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(DailyOSTheme.eyebrow)
                                     }
-                                    Text("End")
-                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                        .foregroundStyle(DailyOSTheme.eyebrow)
                                 }
 
                                 VStack(spacing: 8) {

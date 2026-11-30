@@ -317,16 +317,14 @@ private struct AlarmCardRowView: View {
                             .foregroundStyle(alarm.isEnabled ? DailyOSTheme.solarAccent : DailyOSTheme.eyebrow)
                     }
 
-                    if alarm.bedtimeReminderEnabled {
-                        let bed = alarm.bedtimeSchedule()
-                        Label("Bed \(bed.lightsOutText)", systemImage: "moon.zzz.fill")
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(DailyOSTheme.indigoGlow.opacity(alarm.isEnabled ? 0.14 : 0.06), in: Capsule())
-                            .foregroundStyle(alarm.isEnabled ? DailyOSTheme.periwinkle : DailyOSTheme.eyebrow)
-                    }
+                    let optimal5 = AlarmItem.computeBedtime(wakeHour: alarm.hour, wakeMinute: alarm.minute, cycles: 5, windDownMinutes: 0)
+                    Label("\(optimal5.lightsOutText) • 5c", systemImage: "moon.zzz.fill")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(DailyOSTheme.indigoGlow.opacity(alarm.isEnabled ? 0.14 : 0.06), in: Capsule())
+                        .foregroundStyle(alarm.isEnabled ? DailyOSTheme.periwinkle : DailyOSTheme.eyebrow)
                 }
             }
         }

@@ -90,8 +90,8 @@ struct HabitsListView: View {
 
     private var nightBedtimeTargetLabel: String? {
         guard let alarm = nextEnabledAlarm else { return nil }
-        let bed = alarm.bedtimeSchedule()
-        return "Lights out \(bed.lightsOutText) • \(alarm.sleepCycleCount) cycles"
+        let optimal = AlarmItem.computeBedtime(wakeHour: alarm.hour, wakeMinute: alarm.minute, cycles: 5, windDownMinutes: 0)
+        return "5 cycles • \(optimal.lightsOutText)"
     }
 
     private var isInNightWindow: Bool {

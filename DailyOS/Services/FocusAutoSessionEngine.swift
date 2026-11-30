@@ -152,6 +152,33 @@ final class FocusAutoSessionEngine: ObservableObject {
         activeSession?.requiresPhotoProof ?? adHocRequiresPhotoProof
     }
 
+    var isScheduledWallClockSession: Bool {
+        activeSession?.isScheduledWallClock == true
+    }
+
+    /// Done button unlocks ONLY once the full session duration has actually elapsed (`remainingSeconds <= 0` / `now >= endDate`).
+    var canCompleteActiveSession: Bool {
+        guard let session = activeSession else { return false }
+        return remainingSeconds <= 0 || Date() >= session.endDate
+    }
+
+    var formattedLockedRemainingLabel: String {
+        let secs = max(0, remainingSeconds)
+        if secs >= 3600 {
+            let h = secs / 3600
+            let m = Int(ceil(Double(secs % 3600) / 60.0))
+            if m >= 60 {
+                return "Locked • \(h + 1)h left"
+            }
+            return m > 0 ? "Locked • \(h)h \(m)m left" : "Locked • \(h)h left"
+        }
+        if secs >= 60 {
+            let mins = max(1, Int(ceil(Double(secs) / 60.0)))
+            return "Locked • \(mins)m left"
+        }
+        return "Locked • \(max(1, secs))s left"
+    }
+
     // MARK: - Explicit Controls (Play/Pause Strictly Toggles Active Work Tracking; Main Clock Never Stops!)
 
     func focusOnScheduledBlock(
@@ -165,6 +192,10 @@ final class FocusAutoSessionEngine: ObservableObject {
         autoStartTracking: Bool = true,
         openTimerSheet: Bool = true
     ) {
+        // Hard Guard: NEVER start a scheduled timed block before its actual startDate or after its endDate!
+        let now = Date()
+        guard now >= startDate && now < endDate else { return }
+
         completionOverlay = .none
         dismissedScheduledIDs.remove(taskID)
         escalatedScheduledIDs.insert(taskID)
@@ -297,6 +328,8 @@ final class FocusAutoSessionEngine: ObservableObject {
 
     func completeActiveTaskAndCelebrate() {
         guard let session = activeSession else { return }
+        // Hard Guard: Lock "Done" until the scheduled/timer endDate has actually been reached!
+        guard remainingSeconds <= 0 || Date() >= session.endDate else { return }
 
         markTaskOrCalendarEventCompleted(sessionID: session.id)
         PhotoProofScheduler.shared.cancelProofs(for: session.id)
@@ -313,7 +346,7 @@ final class FocusAutoSessionEngine: ObservableObject {
         let workedMinutes = activeDeepWorkSeconds / 60 + (unloggedActiveSecondsRemainder >= 30 ? 1 : 0)
         let totalMins = totalBlockMinutes
 
-        if activeDeepWorkSeconds >= 30 || elapsedSeconds >= 60 {
+        if workedMinutes > 0 {
             HabitMetricsEngine.incrementFocusSessionsToday()
             WidgetSyncCoordinator.syncSnapshotFromStore()
             Task { await DailyNotificationManager.shared.refreshScheduledNotifications() }
@@ -344,7 +377,11 @@ final class FocusAutoSessionEngine: ObservableObject {
             calendarBlocks: FocusAccountabilityManager.shared.upcomingBlocks
         )
 
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        if workedMinutes > 0 {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } else {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
     }
 
     func dismissCompletionOverlay() {
@@ -475,7 +512,8 @@ final class FocusAutoSessionEngine: ObservableObject {
         requiresPhotoProof: Bool,
         startAudioRamp: Bool = true
     ) {
-        guard !AlarmEngine.shared.isAlarmRinging else { return }
+        let now = Date()
+        guard !AlarmEngine.shared.isAlarmRinging, now >= startDate, now < endDate else { return }
         escalatedScheduledIDs.insert(taskID)
         pendingExtra2MinReturns.removeValue(forKey: taskID)
         FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: taskID)
