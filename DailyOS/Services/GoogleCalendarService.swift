@@ -140,7 +140,10 @@ enum GoogleCalendarService {
         }
 
         // Refresh pulled remote blocks silently (duplicates filtered automatically by googleCalendarEventID)
+        // and immediately reschedule Focus notifications + reload widgets.
         await FocusAccountabilityManager.shared.syncAllSources()
+        FocusNudgeScheduler.shared.rescheduleFromStore()
+        WidgetSyncCoordinator.syncSnapshotFromStore()
     }
 
     // MARK: - Delete Linked Google Calendar Event
@@ -176,6 +179,8 @@ enum GoogleCalendarService {
         }
 
         await FocusAccountabilityManager.shared.syncAllSources()
+        FocusNudgeScheduler.shared.rescheduleFromStore()
+        WidgetSyncCoordinator.syncSnapshotFromStore()
     }
 
     // MARK: - Payload Builder & REST Helpers

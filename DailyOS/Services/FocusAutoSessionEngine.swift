@@ -78,10 +78,19 @@ final class FocusAutoSessionEngine: ObservableObject {
     private var tickCancellable: AnyCancellable?
     private var unloggedActiveSecondsRemainder: Int = 0
     private var lastSyncedLiveActivityWorkedMinutes: Int = -1
+    private var lastSyncedWorkNextTaskKey: String = ""
+    private var lastRegularLiveActivityKey: String = ""
+    private var hasArmedPhotoProofForCurrentSession: Bool = false
     private var dismissedScheduledIDs: Set<String> = []
     private var escalatedScheduledIDs: Set<String> = []
     private var pendingExtra2MinReturns: [String: PendingExtra2MinReturn] = [:]
     private var lastAutoEvaluatedMinuteKey: String = ""
+
+    struct LiveActivityNextTask: Equatable {
+        let title: String
+        let startTime: String
+        let summary: String
+    }
 
     private init() {
         tickCancellable = Timer.publish(every: 1.0, on: .main, in: .common)
@@ -154,6 +163,23 @@ final class FocusAutoSessionEngine: ObservableObject {
         activeSession?.isScheduledWallClock == true
     }
 
+    // MARK: - Hard Work-Session Authorization Gate (NEVER Auto-Start, Escalate, PiP, or Photo-Proof Regular Tasks)
+
+    func isScheduledTaskCurrentlyWorkSession(taskID: String) -> Bool {
+        if taskID.hasPrefix("adhoc_") {
+            return true
+        }
+        let allTasks = SharedModelContainer.shared.fetchFocusTasks()
+        if let matchedTask = allTasks.first(where: { $0.id.uuidString == taskID }) {
+            return matchedTask.isWorkSession
+        }
+        let blocks = FocusAccountabilityManager.shared.upcomingBlocks
+        if let matchedBlock = blocks.first(where: { $0.id == taskID || CalendarEventCompletionStore.eventKey(for: $0) == taskID }) {
+            return CalendarWorkModeStore.shared.isWorkSession(matchedBlock)
+        }
+        return false
+    }
+
     // MARK: - Activate Scheduled Work Block (Strictly Inside [startDate, endDate), Starts PAUSED Until User Taps Start)
 
     func focusOnScheduledWorkBlock(
@@ -165,11 +191,13 @@ final class FocusAutoSessionEngine: ObservableObject {
         requiresPhotoProof: Bool = false,
         openTimerSheet: Bool = true
     ) {
-        // Hard Guard: NEVER start a scheduled block before startDate or after endDate!
+        // Hard Work-Only & Wall-Clock Guard: NEVER start a Regular task or outside [startDate, endDate)!
+        guard isScheduledTaskCurrentlyWorkSession(taskID: taskID) else { return }
         let now = Date()
         guard now >= startDate && now < endDate else { return }
 
         completionOverlay = .none
+        lastRegularLiveActivityKey = ""
         dismissedScheduledIDs.remove(taskID)
         pendingExtra2MinReturns.removeValue(forKey: taskID)
         if activeTaskEscalation?.id == taskID {
@@ -195,6 +223,8 @@ final class FocusAutoSessionEngine: ObservableObject {
             activeDeepWorkSeconds = 0
             unloggedActiveSecondsRemainder = 0
             lastSyncedLiveActivityWorkedMinutes = -1
+            lastSyncedWorkNextTaskKey = ""
+            hasArmedPhotoProofForCurrentSession = false
         }
 
         remainingSeconds = max(0, Int(ceil(endDate.timeIntervalSince(now))))
@@ -214,12 +244,14 @@ final class FocusAutoSessionEngine: ObservableObject {
         taskNotes: String = ""
     ) {
         completionOverlay = .none
+        lastRegularLiveActivityKey = ""
         let mins = max(5, min(240, minutes ?? adHocDurationMinutes))
         adHocDurationMinutes = mins
         let now = Date()
         let end = now.addingTimeInterval(TimeInterval(mins * 60))
         let id = taskID ?? "adhoc_\(Int(now.timeIntervalSince1970))"
-        let proofEnabled = requiresPhotoProof ?? adHocRequiresPhotoProof
+        let allowedPhoto = isScheduledTaskCurrentlyWorkSession(taskID: id)
+        let proofEnabled = allowedPhoto && (requiresPhotoProof ?? adHocRequiresPhotoProof)
 
         activeSession = LiveSession(
             id: id,
@@ -236,19 +268,131 @@ final class FocusAutoSessionEngine: ObservableObject {
         hasUserStarted = true
         isTrackingDeepWork = true
         lastSyncedLiveActivityWorkedMinutes = -1
+        lastSyncedWorkNextTaskKey = ""
+        hasArmedPhotoProofForCurrentSession = false
 
         if proofEnabled {
+            hasArmedPhotoProofForCurrentSession = true
             PhotoProofScheduler.shared.scheduleProofs(
                 taskID: id,
                 taskTitle: activeSession?.title ?? "Work Session",
                 taskNotes: taskNotes,
                 taskStart: now,
                 durationMinutes: mins,
+                isWorkSession: true,
                 triggerInitialImmediatelyIfNow: false
             )
         }
 
         syncLiveActivityAndPiP(armPiP: true, restartLiveActivity: true)
+    }
+
+    /// Keeps active Work session's Photo Proof armed state synced when toggled mid-session.
+    func updateActiveSessionPhotoProof(taskID: String, enabled: Bool) {
+        guard let session = activeSession, session.id == taskID else { return }
+        let effectiveEnabled = enabled && isScheduledTaskCurrentlyWorkSession(taskID: taskID)
+        activeSession = LiveSession(
+            id: session.id,
+            title: session.title,
+            startDate: session.startDate,
+            endDate: session.endDate,
+            isScheduledWallClock: session.isScheduledWallClock,
+            requiresPhotoProof: effectiveEnabled,
+            taskNotes: session.taskNotes
+        )
+        if effectiveEnabled {
+            if hasUserStarted && !hasArmedPhotoProofForCurrentSession {
+                hasArmedPhotoProofForCurrentSession = true
+                let minsLeft = max(5, Int(ceil(session.endDate.timeIntervalSinceNow / 60.0)))
+                PhotoProofScheduler.shared.scheduleProofs(
+                    taskID: session.id,
+                    taskTitle: session.title,
+                    taskNotes: session.taskNotes,
+                    taskStart: Date(),
+                    durationMinutes: minsLeft,
+                    isWorkSession: true,
+                    triggerInitialImmediatelyIfNow: false
+                )
+            }
+        } else {
+            hasArmedPhotoProofForCurrentSession = false
+            PhotoProofScheduler.shared.cancelProofs(for: session.id)
+        }
+    }
+
+    // MARK: - Instant Teardown When Switching Active Work Session -> Regular Task
+
+    func teardownWorkSessionSwitchedToRegular(
+        taskID: String,
+        alternatePhotoProofKey: String? = nil,
+        title: String,
+        startDate: Date?,
+        endDate: Date?
+    ) {
+        // 1. Immediately stop & dismiss active Work session & prevent FocusActiveTimerSheet from auto-popping
+        let wasActiveSession = (activeSession?.id == taskID)
+        if wasActiveSession {
+            activeSession = nil
+            hasUserStarted = false
+            isTrackingDeepWork = false
+            remainingSeconds = adHocDurationMinutes * 60
+            activeDeepWorkSeconds = 0
+            unloggedActiveSecondsRemainder = 0
+            lastSyncedLiveActivityWorkedMinutes = -1
+            lastSyncedWorkNextTaskKey = ""
+            hasArmedPhotoProofForCurrentSession = false
+            completionOverlay = .none
+            shouldPresentTimerSheet = false
+        }
+        dismissedScheduledIDs.insert(taskID)
+        escalatedScheduledIDs.remove(taskID)
+        pendingExtra2MinReturns.removeValue(forKey: taskID)
+
+        // 2. Immediately dismiss any active T+3m escalation for this task
+        if activeTaskEscalation?.id == taskID {
+            AlarmAudioManager.shared.stopTaskEscalationRamp()
+            activeTaskEscalation = nil
+            AlarmSuppressionState.shared.setTaskEscalationActive(false)
+        }
+
+        // 3. Immediately stop Floating PiP bar ONLY if this was the live session (or no other Work session is live)
+        if wasActiveSession || activeSession == nil {
+            FocusPiPManager.shared.stop()
+        }
+
+        // 4. Immediately cancel ALL pending & delivered Photo Proof + Work start/escalation notifications
+        PhotoProofScheduler.shared.cancelProofs(for: taskID)
+        PhotoProofLogStore.clearRecord(for: taskID)
+        if let altKey = alternatePhotoProofKey, altKey != taskID {
+            PhotoProofScheduler.shared.cancelProofs(for: altKey)
+            PhotoProofLogStore.clearRecord(for: altKey)
+        }
+        PhotoProofScheduler.shared.logRevision += 1
+
+        FocusNudgeScheduler.shared.cancelAllPendingAndDelivered(for: taskID, rescheduleAfter: true)
+
+        // 5. Immediately transition Lock Screen Live Activity into calm Regular display mode (if currently active)
+        let now = Date()
+        if activeSession == nil, let start = startDate, let end = endDate, start <= now && now < end {
+            let nextInfo = nextTaskInfoForLiveActivity(excludingID: taskID)
+            let rangeLabel = formatTimeRangeLabel(start: start, end: end)
+            lastRegularLiveActivityKey = "\(taskID)|\(title)|\(Int(start.timeIntervalSince1970))|\(Int(end.timeIntervalSince1970))|\(nextInfo?.title ?? "")|\(nextInfo?.startTime ?? "")"
+            FocusLiveActivityManager.shared.startOrUpdateRegular(
+                taskTitle: title,
+                startDate: start,
+                endDate: end,
+                nextTaskTitle: nextInfo?.title,
+                nextTaskStartTime: nextInfo?.startTime,
+                timeRangeLabel: rangeLabel
+            )
+        } else if activeSession == nil {
+            lastRegularLiveActivityKey = ""
+            FocusLiveActivityManager.shared.endAll()
+            syncRegularLiveActivityIfNeeded(force: true)
+        }
+
+        // 6. Immediately refresh Home & Lock Screen widgets
+        WidgetSyncCoordinator.syncSnapshotFromStore()
     }
 
     // MARK: - Single Dynamic Button Action: Start (Yellow) -> Pause (Yellow) -> Resume (Green)
@@ -299,7 +443,8 @@ final class FocusAutoSessionEngine: ObservableObject {
                 FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: session.id)
             }
 
-            if active && !wasTracking && session.requiresPhotoProof {
+            if active && !wasTracking && session.requiresPhotoProof && !hasArmedPhotoProofForCurrentSession && isScheduledTaskCurrentlyWorkSession(taskID: session.id) {
+                hasArmedPhotoProofForCurrentSession = true
                 let minsLeft = max(5, Int(ceil(Double(remainingSeconds) / 60.0)))
                 PhotoProofScheduler.shared.scheduleProofs(
                     taskID: session.id,
@@ -307,6 +452,7 @@ final class FocusAutoSessionEngine: ObservableObject {
                     taskNotes: session.taskNotes,
                     taskStart: Date(),
                     durationMinutes: minsLeft,
+                    isWorkSession: true,
                     triggerInitialImmediatelyIfNow: false
                 )
             }
@@ -438,17 +584,15 @@ final class FocusAutoSessionEngine: ObservableObject {
         activeDeepWorkSeconds = 0
         unloggedActiveSecondsRemainder = 0
         lastSyncedLiveActivityWorkedMinutes = -1
+        lastSyncedWorkNextTaskKey = ""
+        lastRegularLiveActivityKey = ""
+        hasArmedPhotoProofForCurrentSession = false
         FocusLiveActivityManager.shared.endAll()
         FocusPiPManager.shared.stopAndDisarmPiP()
     }
 
     private func rescheduleRemainingNudges() {
-        let todayKey = HabitItem.dateKey()
-        let tasks = SharedModelContainer.shared.fetchFocusTasks(dayKey: todayKey)
-        FocusNudgeScheduler.shared.rescheduleUpcomingNudges(
-            tasks: tasks,
-            calendarBlocks: FocusAccountabilityManager.shared.upcomingBlocks
-        )
+        FocusNudgeScheduler.shared.rescheduleFromStore()
     }
 
     // MARK: - Persistence Helpers (FocusTaskItem & Imported Calendar Events)
@@ -506,7 +650,15 @@ final class FocusAutoSessionEngine: ObservableObject {
 
     // MARK: - Live Next-Up Task Discovery (For End Summary & Lock Screen Live Activity)
 
-    func nextTaskSummaryForLiveActivity(excludingID: String? = nil) -> String? {
+    func formatTimeRangeLabel(start: Date, end: Date) -> String {
+        let f = DateFormatter()
+        f.calendar = ISOWeekCalendar.current
+        f.timeZone = TimeZone.current
+        f.dateFormat = "HH:mm"
+        return "\(f.string(from: start))–\(f.string(from: end))"
+    }
+
+    func nextTaskInfoForLiveActivity(excludingID: String? = nil) -> LiveActivityNextTask? {
         let now = Date()
         let todayKey = HabitItem.dateKey(for: now)
         let tasks = SharedModelContainer.shared.fetchFocusTasks(dayKey: todayKey)
@@ -537,7 +689,16 @@ final class FocusAutoSessionEngine: ObservableObject {
         f.calendar = ISOWeekCalendar.current
         f.timeZone = TimeZone.current
         f.dateFormat = "HH:mm"
-        return "Next: \(next.title) · \(f.string(from: next.startDate))"
+        let startText = f.string(from: next.startDate)
+        return LiveActivityNextTask(
+            title: next.title,
+            startTime: startText,
+            summary: "Next: \(next.title) · \(startText)"
+        )
+    }
+
+    func nextTaskSummaryForLiveActivity(excludingID: String? = nil) -> String? {
+        nextTaskInfoForLiveActivity(excludingID: excludingID)?.summary
     }
 
     func computeNextUpTask(excludingID: String? = nil) -> NextUpTaskInfo {
@@ -612,6 +773,11 @@ final class FocusAutoSessionEngine: ObservableObject {
         requiresPhotoProof: Bool,
         startAudioRamp: Bool = true
     ) {
+        // Hard Work-Only Gate: NEVER escalate ANY Regular task (`isWorkSession == false`)!
+        guard isScheduledTaskCurrentlyWorkSession(taskID: taskID) else {
+            FocusNudgeScheduler.shared.cancelAllPendingAndDelivered(for: taskID)
+            return
+        }
         let now = Date()
         guard !AlarmEngine.shared.isAlarmRinging, now >= startDate, now < endDate else { return }
         escalatedScheduledIDs.insert(taskID)
@@ -704,14 +870,15 @@ final class FocusAutoSessionEngine: ObservableObject {
         let minuteKey = "\(todayKey)_\(ISOWeekCalendar.current.component(.hour, from: now))_\(ISOWeekCalendar.current.component(.minute, from: now))"
         if minuteKey != lastAutoEvaluatedMinuteKey {
             lastAutoEvaluatedMinuteKey = minuteKey
-            FocusNudgeScheduler.shared.rescheduleUpcomingNudges(tasks: tasks, calendarBlocks: calendarBlocks)
+            FocusNudgeScheduler.shared.rescheduleFromStore()
         }
 
-        // 0. Check exact "+2 min" ready buffer foreground return triggers
+        // 0. Check exact "+2 min" ready buffer foreground return triggers (Work sessions ONLY!)
         if activeTaskEscalation == nil && !AlarmEngine.shared.isAlarmRinging && PhotoProofScheduler.shared.activeCaptureRequest == nil {
             if let readyEntry = pendingExtra2MinReturns.values.first(where: { $0.returnDate <= now }) {
                 pendingExtra2MinReturns.removeValue(forKey: readyEntry.escalation.id)
-                if UIApplication.shared.applicationState == .active {
+                if isScheduledTaskCurrentlyWorkSession(taskID: readyEntry.escalation.id),
+                   UIApplication.shared.applicationState == .active {
                     presentTaskEscalation(
                         taskID: readyEntry.escalation.id,
                         title: readyEntry.escalation.title,
@@ -726,8 +893,17 @@ final class FocusAutoSessionEngine: ObservableObject {
             }
         }
 
-        // If a scheduled Work session is already active, check T+3m foreground escalation if still NOT started
+        // If a scheduled Work session is already active, verify it is STILL a Work session; if switched to Regular, tear down immediately!
         if let current = activeSession, current.endDate > now {
+            if current.isScheduledWallClock && !isScheduledTaskCurrentlyWorkSession(taskID: current.id) {
+                teardownWorkSessionSwitchedToRegular(
+                    taskID: current.id,
+                    title: current.title,
+                    startDate: current.startDate,
+                    endDate: current.endDate
+                )
+                return
+            }
             if current.isScheduledWallClock && UIApplication.shared.applicationState == .active {
                 FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: current.id)
                 if !hasUserStarted
@@ -827,19 +1003,84 @@ final class FocusAutoSessionEngine: ObservableObject {
             }
             return
         }
+
+        // 3. No Work session is active -> if a Regular task IS currently active, display calm Regular Live Activity
+        //    automatically while keeping FocusActiveTimerSheet closed and FocusPiPManager OFF!
+        syncRegularLiveActivityIfNeeded(force: false)
+    }
+
+    /// Shows calm Regular Live Activity when NO Work session is active and a Regular task is inside `[startDate, endDate)`.
+    /// NEVER opens `FocusActiveTimerSheet` and NEVER starts `FocusPiPManager`.
+    func syncRegularLiveActivityIfNeeded(force: Bool = false) {
+        guard activeSession == nil else { return }
+
+        let now = Date()
+        let todayKey = HabitItem.dateKey(for: now)
+        let tasks = SharedModelContainer.shared.fetchFocusTasks(dayKey: todayKey)
+        let calendarBlocks = FocusAccountabilityManager.shared.upcomingBlocks
+        let linkedIDs = Set(tasks.compactMap(\.googleCalendarEventID).filter { !$0.isEmpty })
+
+        var activeRegularCandidates: [(id: String, title: String, startDate: Date, endDate: Date)] = []
+
+        for task in tasks where !task.isCompleted && !task.isWorkSession {
+            guard let start = task.startTime else { continue }
+            let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
+            guard start <= now && now < end else { continue }
+            activeRegularCandidates.append((task.id.uuidString, task.title, start, end))
+        }
+
+        for block in calendarBlocks where !block.isAllDay && block.dayKey == todayKey {
+            if let rID = block.remoteEventID, linkedIDs.contains(rID) { continue }
+            guard !CalendarWorkModeStore.shared.isWorkSession(block) else { continue }
+            if CalendarEventCompletionStore.shared.isCompleted(block) { continue }
+            guard block.startDate <= now && now < block.endDate else { continue }
+            activeRegularCandidates.append((block.id, block.title, block.startDate, block.endDate))
+        }
+
+        if let currentRegular = activeRegularCandidates.sorted(by: { $0.startDate < $1.startDate }).first {
+            let nextInfo = nextTaskInfoForLiveActivity(excludingID: currentRegular.id)
+            let rangeLabel = formatTimeRangeLabel(start: currentRegular.startDate, end: currentRegular.endDate)
+            let stateKey = "\(currentRegular.id)|\(currentRegular.title)|\(Int(currentRegular.startDate.timeIntervalSince1970))|\(Int(currentRegular.endDate.timeIntervalSince1970))|\(nextInfo?.title ?? "")|\(nextInfo?.startTime ?? "")"
+            if force || stateKey != lastRegularLiveActivityKey {
+                lastRegularLiveActivityKey = stateKey
+                FocusLiveActivityManager.shared.startOrUpdateRegular(
+                    taskTitle: currentRegular.title,
+                    startDate: currentRegular.startDate,
+                    endDate: currentRegular.endDate,
+                    nextTaskTitle: nextInfo?.title,
+                    nextTaskStartTime: nextInfo?.startTime,
+                    timeRangeLabel: rangeLabel
+                )
+            }
+        } else if !lastRegularLiveActivityKey.isEmpty {
+            lastRegularLiveActivityKey = ""
+            FocusLiveActivityManager.shared.endAll()
+        }
     }
 
     /// Called when app becomes `.active` so an ongoing scheduled Work session immediately opens `FocusActiveTimerSheet`
-    /// and cancels remaining start/escalation notifications.
+    /// and cancels remaining start/escalation notifications — OR if no Work session is active and a Regular task is ongoing,
+    /// refreshes calm Regular Live Activity while keeping `FocusActiveTimerSheet` closed and `FocusPiPManager` OFF.
     func handleAppBecameActive() {
         evaluateAutoStartSchedule()
         if let current = activeSession, current.isScheduledWallClock, current.endDate > Date() {
+            guard isScheduledTaskCurrentlyWorkSession(taskID: current.id) else {
+                teardownWorkSessionSwitchedToRegular(
+                    taskID: current.id,
+                    title: current.title,
+                    startDate: current.startDate,
+                    endDate: current.endDate
+                )
+                return
+            }
             FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: current.id)
             if activeTaskEscalation == nil
                 && !AlarmEngine.shared.isAlarmRinging
                 && PhotoProofScheduler.shared.activeCaptureRequest == nil {
                 shouldPresentTimerSheet = true
             }
+        } else if activeSession == nil {
+            syncRegularLiveActivityIfNeeded(force: true)
         }
     }
 
@@ -858,22 +1099,29 @@ final class FocusAutoSessionEngine: ObservableObject {
             activeDeepWorkSeconds += 1
             unloggedActiveSecondsRemainder += 1
             if unloggedActiveSecondsRemainder >= 60 {
-                unloggedActiveSecondsRemainder -= 60
+                unloggedActiveSecondsRemainder -= 1 * 60
                 HabitMetricsEngine.addFocusMinutesToday(1)
                 WidgetSyncCoordinator.syncSnapshotFromStore()
             }
         }
 
-        // Refresh Lock Screen Live Activity whenever logged worked minutes changes
+        // Refresh Lock Screen Live Activity whenever logged worked minutes or next task changes
         let workedMins = activeMinutesLoggedForSession
-        if workedMins != lastSyncedLiveActivityWorkedMinutes {
+        let nextInfo = nextTaskInfoForLiveActivity(excludingID: session.id)
+        let nextKey = "\(nextInfo?.title ?? "")|\(nextInfo?.startTime ?? "")"
+        if workedMins != lastSyncedLiveActivityWorkedMinutes || nextKey != lastSyncedWorkNextTaskKey {
             lastSyncedLiveActivityWorkedMinutes = workedMins
+            lastSyncedWorkNextTaskKey = nextKey
             FocusLiveActivityManager.shared.update(
                 startDate: session.startDate,
                 endDate: session.endDate,
                 isPaused: !isTrackingDeepWork,
                 workedMinutes: workedMins,
-                nextTaskSummary: nextTaskSummaryForLiveActivity(excludingID: session.id)
+                nextTaskSummary: nextInfo?.summary,
+                nextTaskTitle: nextInfo?.title,
+                nextTaskStartTime: nextInfo?.startTime,
+                isRegularTask: false,
+                timeRangeLabel: formatTimeRangeLabel(start: session.startDate, end: session.endDate)
             )
         }
 
@@ -886,15 +1134,12 @@ final class FocusAutoSessionEngine: ObservableObject {
     }
 
     private func makePiPSnapshot(for session: LiveSession) -> FocusPiPManager.PillSnapshot {
-        let fixedMins: Int? = session.requiresPhotoProof
-            ? PhotoProofScheduler.shared.fixedIntervalMinutesUntilNextPhoto(for: session.id)
-            : nil
-        return FocusPiPManager.PillSnapshot(
+        FocusPiPManager.PillSnapshot(
             elapsedMinutes: elapsedMinutes,
             totalMinutes: totalBlockMinutes,
             progressFraction: elapsedProgressFraction,
             isActiveDeepWork: isTrackingDeepWork,
-            fixedIntervalMinutesUntilNextPhoto: fixedMins,
+            fixedIntervalMinutesUntilNextPhoto: nil,
             activePhotoCountdownSeconds: PhotoProofScheduler.shared.activeCheckInRemainingSeconds
         )
     }
@@ -914,8 +1159,10 @@ final class FocusAutoSessionEngine: ObservableObject {
         }
 
         let workedMins = activeMinutesLoggedForSession
-        let nextSummary = nextTaskSummaryForLiveActivity(excludingID: session.id)
+        let nextInfo = nextTaskInfoForLiveActivity(excludingID: session.id)
+        let timeRange = formatTimeRangeLabel(start: session.startDate, end: session.endDate)
         lastSyncedLiveActivityWorkedMinutes = workedMins
+        lastSyncedWorkNextTaskKey = "\(nextInfo?.title ?? "")|\(nextInfo?.startTime ?? "")"
 
         if restartLiveActivity {
             FocusLiveActivityManager.shared.start(
@@ -925,7 +1172,11 @@ final class FocusAutoSessionEngine: ObservableObject {
                 endDate: session.endDate,
                 isPaused: !isTrackingDeepWork,
                 workedMinutes: workedMins,
-                nextTaskSummary: nextSummary
+                nextTaskSummary: nextInfo?.summary,
+                nextTaskTitle: nextInfo?.title,
+                nextTaskStartTime: nextInfo?.startTime,
+                isRegularTask: false,
+                timeRangeLabel: timeRange
             )
         } else {
             FocusLiveActivityManager.shared.update(
@@ -933,7 +1184,11 @@ final class FocusAutoSessionEngine: ObservableObject {
                 endDate: session.endDate,
                 isPaused: !isTrackingDeepWork,
                 workedMinutes: workedMins,
-                nextTaskSummary: nextSummary
+                nextTaskSummary: nextInfo?.summary,
+                nextTaskTitle: nextInfo?.title,
+                nextTaskStartTime: nextInfo?.startTime,
+                isRegularTask: false,
+                timeRangeLabel: timeRange
             )
         }
     }

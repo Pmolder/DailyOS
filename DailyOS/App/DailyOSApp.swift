@@ -60,15 +60,36 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         } else if let type = userInfo["type"] as? String,
                   (type == FocusNudgeScheduler.taskEscalationType || type == FocusNudgeScheduler.extra2MinReturnType) {
             Task { @MainActor in
+                let isWork = (userInfo["isWorkSession"] as? Bool) ?? false
+                let isPhoto = (userInfo["isPhotoCheckIn"] as? Bool) ?? false
+                let taskID = (userInfo["taskID"] as? String) ?? ""
+                guard (isWork || isPhoto),
+                      FocusAutoSessionEngine.shared.isScheduledTaskCurrentlyWorkSession(taskID: taskID) else {
+                    if !taskID.isEmpty {
+                        FocusNudgeScheduler.shared.cancelAllPendingAndDelivered(for: taskID)
+                    }
+                    return
+                }
                 _ = FocusNudgeScheduler.shared.handleNotificationTap(userInfo: userInfo)
             }
             completionHandler([])
             return
-        } else if let type = userInfo["type"] as? String, type == FocusNudgeScheduler.startNudgeType {
+        } else if let type = userInfo["type"] as? String,
+                  (type == FocusNudgeScheduler.startNudgeType || type == FocusNudgeScheduler.pre1HeadsUpType) {
             Task { @MainActor in
-                FocusNudgeScheduler.shared.handleDeliveredNudgeReplacement(userInfo: userInfo)
+                let taskID = (userInfo["taskID"] as? String) ?? ""
+                guard FocusAutoSessionEngine.shared.isScheduledTaskCurrentlyWorkSession(taskID: taskID) else {
+                    if !taskID.isEmpty {
+                        FocusNudgeScheduler.shared.cancelAllPendingAndDelivered(for: taskID)
+                    }
+                    completionHandler([])
+                    return
+                }
+                if type == FocusNudgeScheduler.startNudgeType {
+                    FocusNudgeScheduler.shared.handleDeliveredNudgeReplacement(userInfo: userInfo)
+                }
+                completionHandler([.banner, .list, .sound])
             }
-            completionHandler([.banner, .list, .sound])
             return
         } else if let type = userInfo["type"] as? String, type == "focus_task_alarm" {
             let taskID = (userInfo["taskID"] as? String) ?? "active_focus_task"

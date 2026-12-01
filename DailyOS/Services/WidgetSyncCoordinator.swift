@@ -89,16 +89,22 @@ enum WidgetSyncCoordinator {
             )
         }
 
-        let todayTasks = store.fetchFocusTasks(dayKey: todayKey)
-        let tomorrowDate = cal.date(byAdding: .day, value: 1, to: today) ?? today.addingTimeInterval(86400)
-        let tomorrowKey = HabitItem.dateKey(for: tomorrowDate)
-        let tomorrowTasks = store.fetchFocusTasks(dayKey: tomorrowKey)
-        let horizonTasks = todayTasks + tomorrowTasks
-        let linkedIDs = Set(horizonTasks.compactMap(\.googleCalendarEventID).filter { !$0.isEmpty })
+        let allFocusTasks = store.fetchFocusTasks()
+        let todayTasks = allFocusTasks.filter { $0.dayKey == todayKey }
+        let linkedTodayIDs = Set(
+            todayTasks
+                .compactMap { $0.googleCalendarEventID?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
 
-        let todayCalBlocks = FocusAccountabilityManager.shared.upcomingBlocks.filter { block in
+        let accountability = FocusAccountabilityManager.shared
+        let todayCalBlocks = accountability.upcomingBlocks.filter { block in
             guard block.dayKey == todayKey else { return false }
-            if let rID = block.remoteEventID, linkedIDs.contains(rID) { return false }
+            if let rID = block.remoteEventID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rID.isEmpty,
+               linkedTodayIDs.contains(rID) {
+                return false
+            }
             return true
         }
         let calDone = todayCalBlocks.filter { CalendarEventCompletionStore.shared.isCompleted($0) }.count
@@ -111,17 +117,34 @@ enum WidgetSyncCoordinator {
         )
         let globalStreak = HabitMetricsEngine.globalStreakSummary(habits: allHabits, allLogs: allLogs)
 
-        // Assemble 24-hour chronological schedule blocks for Zero-Touch Lock Screen Schedule Widget
-        let horizonEnd = today.addingTimeInterval(24 * 3600)
+        // Assemble chronological schedule blocks for today + tomorrow (36-hour horizon)
+        // using exact Date comparisons (never fragile day-key string filters).
+        let windowStart = today.addingTimeInterval(-300)
+        let horizonEnd = today.addingTimeInterval(36 * 3600)
         var scheduleBlocks: [WidgetScheduleBlock] = []
-        for task in horizonTasks {
+        var seenIDs = Set<String>()
+
+        // Collect linked Google Calendar event IDs ONLY from timed local FocusTaskItems so
+        // linked duplicates are suppressed without ever dropping unlinked Google Calendar events.
+        var linkedTimedRemoteIDs = Set<String>()
+        for task in allFocusTasks where task.startTime != nil {
+            if let rID = task.googleCalendarEventID?.trimmingCharacters(in: .whitespacesAndNewlines), !rID.isEmpty {
+                linkedTimedRemoteIDs.insert(rID)
+            }
+        }
+
+        // 1. All timed manual FocusTaskItems across today & tomorrow
+        for task in allFocusTasks {
             guard let start = task.startTime else { continue }
             let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
-            guard end > today.addingTimeInterval(-300) && start <= horizonEnd else { continue }
+            guard end > windowStart && start <= horizonEnd else { continue }
+            let blockID = "task_\(task.id.uuidString)"
+            guard seenIDs.insert(blockID).inserted else { continue }
+            let cleanTitle = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
             scheduleBlocks.append(
                 WidgetScheduleBlock(
-                    id: task.id.uuidString,
-                    title: task.title,
+                    id: blockID,
+                    title: cleanTitle.isEmpty ? "Scheduled Task" : cleanTitle,
                     startDate: start,
                     endDate: end,
                     isWorkSession: task.isWorkSession,
@@ -129,9 +152,21 @@ enum WidgetSyncCoordinator {
                 )
             )
         }
-        for block in FocusAccountabilityManager.shared.upcomingBlocks where !block.isAllDay {
-            if let rID = block.remoteEventID, linkedIDs.contains(rID) { continue }
-            guard block.endDate > today.addingTimeInterval(-300) && block.startDate <= horizonEnd else { continue }
+
+        // 2. All selected imported Google Calendar, Google Tasks, Apple Calendar & local ManualFocusBlocks
+        var loadedGoogleCalendarCount = 0
+        var loadedGoogleTasksCount = 0
+        for block in accountability.upcomingBlocks {
+            guard !block.isAllDay, block.endDate > block.startDate else { continue }
+            if block.source == .googleCalendar { loadedGoogleCalendarCount += 1 }
+            if block.source == .googleTasks { loadedGoogleTasksCount += 1 }
+            if let rID = block.remoteEventID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rID.isEmpty,
+               linkedTimedRemoteIDs.contains(rID) {
+                continue
+            }
+            guard block.endDate > windowStart && block.startDate <= horizonEnd else { continue }
+            guard seenIDs.insert(block.id).inserted else { continue }
             let isWork = CalendarWorkModeStore.shared.isWorkSession(block)
             let isDone = CalendarEventCompletionStore.shared.isCompleted(block)
             scheduleBlocks.append(
@@ -145,7 +180,60 @@ enum WidgetSyncCoordinator {
                 )
             )
         }
-        scheduleBlocks.sort { $0.startDate < $1.startDate }
+
+        // 3. Direct fallback for SwiftData ManualFocusBlocks if upcomingBlocks hasn't refreshed yet
+        for manual in store.fetchManualFocusBlocks() where manual.isActive && manual.endDate > manual.startDate {
+            let blockID = "local_\(manual.id.uuidString)"
+            guard manual.endDate > windowStart && manual.startDate <= horizonEnd else { continue }
+            guard seenIDs.insert(blockID).inserted else { continue }
+            scheduleBlocks.append(
+                WidgetScheduleBlock(
+                    id: blockID,
+                    title: manual.title,
+                    startDate: manual.startDate,
+                    endDate: manual.endDate,
+                    isWorkSession: false,
+                    isCompleted: false
+                )
+            )
+        }
+
+        // 4. Preserve previously synced Google Calendar / Google Tasks blocks during cold launch
+        // or offline saves BEFORE Google sync completes (prevents wiping the Lock Screen widget to "All clear today").
+        let googleAuth = GoogleAuthService.shared
+        let hasAuthoritativeGoogleSync = accountability.lastGoogleSyncMessage?.hasPrefix("Synced ") == true
+        let shouldPreserveGoogleCal = googleAuth.isConnected
+            && googleAuth.syncGoogleCalendarEnabled
+            && !hasAuthoritativeGoogleSync
+            && loadedGoogleCalendarCount == 0
+        let shouldPreserveGoogleTasks = googleAuth.isConnected
+            && googleAuth.syncGoogleTasksEnabled
+            && !hasAuthoritativeGoogleSync
+            && loadedGoogleTasksCount == 0
+
+        if shouldPreserveGoogleCal || shouldPreserveGoogleTasks {
+            let previousBlocks = WidgetBridge.loadSnapshot().todayScheduleBlocks
+            for cached in previousBlocks {
+                let isGCal = cached.id.hasPrefix("gcal_")
+                let isGTask = cached.id.hasPrefix("gtask_")
+                guard (shouldPreserveGoogleCal && isGCal) || (shouldPreserveGoogleTasks && isGTask) else {
+                    continue
+                }
+                guard cached.endDate > windowStart && cached.startDate <= horizonEnd else { continue }
+                if isGCal, let lastSep = cached.id.lastIndex(of: "_") {
+                    let maybeRemoteID = String(cached.id[cached.id.index(after: lastSep)...])
+                    if linkedTimedRemoteIDs.contains(maybeRemoteID) { continue }
+                }
+                guard seenIDs.insert(cached.id).inserted else { continue }
+                scheduleBlocks.append(cached)
+            }
+        }
+
+        scheduleBlocks.sort { lhs, rhs in
+            if lhs.startDate != rhs.startDate { return lhs.startDate < rhs.startDate }
+            if lhs.endDate != rhs.endDate { return lhs.endDate < rhs.endDate }
+            return lhs.id < rhs.id
+        }
 
         let snapshot = WidgetSnapshot(
             updatedAt: Date(),

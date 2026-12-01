@@ -146,6 +146,7 @@ enum WidgetBridge {
     static let appGroupID = "group.com.patrik.dailyos"
     private static let snapshotFileName = "widget_snapshot.json"
     private static let deltasFileName = "widget_deltas.json"
+    private static let snapshotDefaultsKey = "dailyos_widget_snapshot_json_v1"
 
     static var isoCalendar: Calendar {
         var cal = Calendar(identifier: .iso8601)
@@ -179,6 +180,10 @@ enum WidgetBridge {
         return fallback
     }
 
+    private static var sharedDefaults: UserDefaults? {
+        UserDefaults(suiteName: appGroupID)
+    }
+
     private static var snapshotURL: URL {
         sharedDirectoryURL.appendingPathComponent(snapshotFileName)
     }
@@ -187,25 +192,51 @@ enum WidgetBridge {
         sharedDirectoryURL.appendingPathComponent(deltasFileName)
     }
 
-    // MARK: - Snapshot Read / Write
+    // MARK: - Snapshot Read / Write (App Group File + UserDefaults Mirror)
 
-    static func loadSnapshot() -> WidgetSnapshot {
-        guard let data = try? Data(contentsOf: snapshotURL) else {
-            return .empty()
-        }
+    private static func decodeSnapshot(from data: Data?) -> WidgetSnapshot? {
+        guard let data, !data.isEmpty else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let snapshot = try? decoder.decode(WidgetSnapshot.self, from: data) else {
+        return try? decoder.decode(WidgetSnapshot.self, from: data)
+    }
+
+    static func loadSnapshot() -> WidgetSnapshot {
+        let fileSnapshot = decodeSnapshot(from: try? Data(contentsOf: snapshotURL))
+        let defaultsSnapshot = decodeSnapshot(from: sharedDefaults?.data(forKey: snapshotDefaultsKey))
+
+        switch (fileSnapshot, defaultsSnapshot) {
+        case let (.some(fileSnap), .some(defSnap)):
+            if defSnap.updatedAt > fileSnap.updatedAt {
+                return defSnap
+            }
+            if fileSnap.updatedAt == defSnap.updatedAt && fileSnap.todayScheduleBlocks.isEmpty && !defSnap.todayScheduleBlocks.isEmpty {
+                return defSnap
+            }
+            return fileSnap
+        case let (.some(fileSnap), .none):
+            return fileSnap
+        case let (.none, .some(defSnap)):
+            return defSnap
+        case (.none, .none):
             return .empty()
         }
-        return snapshot
     }
 
     static func saveSnapshot(_ snapshot: WidgetSnapshot) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(snapshot) else { return }
-        try? data.write(to: snapshotURL, options: .atomic)
+
+        // Keep readable on the Lock Screen after first unlock (never blocked by strict locked-device protection)
+        do {
+            try data.write(to: snapshotURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            try? data.write(to: snapshotURL, options: .atomic)
+        }
+
+        // Mirror into App Group UserDefaults as a resilient secondary store
+        sharedDefaults?.set(data, forKey: snapshotDefaultsKey)
     }
 
     // MARK: - Pending Deltas Queue (Widget -> Main App)
@@ -223,7 +254,11 @@ enum WidgetBridge {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         if let data = try? encoder.encode(existing) {
-            try? data.write(to: deltasURL, options: .atomic)
+            do {
+                try data.write(to: deltasURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            } catch {
+                try? data.write(to: deltasURL, options: .atomic)
+            }
         }
     }
 
@@ -238,6 +273,7 @@ enum WidgetBridge {
     static func clearAllBridgeFiles() {
         try? FileManager.default.removeItem(at: snapshotURL)
         try? FileManager.default.removeItem(at: deltasURL)
+        sharedDefaults?.removeObject(forKey: snapshotDefaultsKey)
     }
 
     // MARK: - Instant Interactive Toggle Mutation (Runs Inside Widget Extension)

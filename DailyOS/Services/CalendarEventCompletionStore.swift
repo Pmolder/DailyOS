@@ -42,12 +42,7 @@ final class CalendarWorkModeStore: ObservableObject {
         UserDefaults.standard.set(map, forKey: Self.workModeMapKey)
         revision += 1
 
-        let todayKey = HabitItem.dateKey()
-        let tasks = SharedModelContainer.shared.fetchFocusTasks(dayKey: todayKey)
-        FocusNudgeScheduler.shared.rescheduleUpcomingNudges(
-            tasks: tasks,
-            calendarBlocks: FocusAccountabilityManager.shared.upcomingBlocks
-        )
+        FocusNudgeScheduler.shared.rescheduleFromStore()
         WidgetSyncCoordinator.syncSnapshotFromStore()
     }
 

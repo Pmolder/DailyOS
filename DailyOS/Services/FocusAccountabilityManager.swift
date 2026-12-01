@@ -85,7 +85,7 @@ final class FocusAccountabilityManager: ObservableObject {
                 loadAvailableAppleCalendars()
             }
         }
-        refreshScheduleLocally()
+        refreshScheduleLocally(notifyExternalCoordinators: false)
     }
 
     var isAppleCalendarAuthorized: Bool {
@@ -268,7 +268,7 @@ final class FocusAccountabilityManager: ObservableObject {
 
     // MARK: - Multi-Day Unified Schedule Assembly
 
-    func refreshScheduleLocally() {
+    func refreshScheduleLocally(notifyExternalCoordinators: Bool = true) {
         let now = Date()
         let cal = ISOWeekCalendar.current
         let todayStart = cal.startOfDay(for: now)
@@ -351,6 +351,15 @@ final class FocusAccountabilityManager: ObservableObject {
         upcomingBlocks = combined
 
         evaluateActiveBlock(at: now)
+
+        if notifyExternalCoordinators {
+            let todayAndTomorrowTasks = FocusNudgeScheduler.fetchTodayAndTomorrowTasks()
+            FocusNudgeScheduler.shared.rescheduleUpcomingNudges(
+                tasks: todayAndTomorrowTasks,
+                calendarBlocks: combined
+            )
+            WidgetSyncCoordinator.syncSnapshotFromStore()
+        }
     }
 
     /// Creates a scheduled local task for ANY future date and time window (e.g., 3 days ahead, 14:00-17:00).
@@ -419,12 +428,12 @@ final class FocusAccountabilityManager: ObservableObject {
 
         if completedCheckInsForCurrentBlock == 0 {
             checkInPhaseLabel = remaining > 0
-                ? "Initial 5-min proof window open"
-                : "Initial 5-min proof missed — Alarm Active!"
+                ? "Photo check-in armed"
+                : "Photo check-in required"
         } else {
             checkInPhaseLabel = remaining > 0
-                ? "Next 30-min recurring proof due"
-                : "Recurring 30-min proof missed — Alarm Active!"
+                ? "Photo check-in armed"
+                : "Photo check-in required"
         }
 
         // Trigger Normal Focus Task Alarm (1% -> 22% over 2 min) if deadline expired!
@@ -441,9 +450,10 @@ final class FocusAccountabilityManager: ObservableObject {
     }
 
     private func evaluateActiveBlock(at now: Date) {
-        // Strictly opt-in ONLY: never auto-trigger photo-proof alarms for calendar events where Photo Proof is OFF!
+        // Strictly Work + opt-in ONLY: never arm or trigger photo-proof for Regular events or events where Photo Proof is OFF!
         let ongoing = upcomingBlocks.first(where: { block in
             guard block.isOngoing(at: now) else { return false }
+            guard CalendarWorkModeStore.shared.isWorkSession(block) else { return false }
             let compKey = CalendarEventCompletionStore.eventKey(for: block)
             if CalendarEventCompletionStore.shared.isCompleted(eventKey: compKey) { return false }
             let proofKey = CalendarPhotoProofStore.stableKey(for: block)
@@ -603,20 +613,7 @@ final class FocusAccountabilityManager: ObservableObject {
         }
     }
 
-    // MARK: - Voluntary Early Proof & Live Camera Proof Submission
-
-    /// Opens live camera proof proactively while within the 5-min initial or 30-min recurring window (before alarm fires).
-    func openVoluntaryProofCapture(for block: FocusBlockDisplayItem) {
-        activeAlarmTitle = block.title
-        activeAlarmNotes = block.notes
-        activeAlarmSource = block.source.badgeTitle
-        lastVerificationFeedback = nil
-        lastVerificationWasRejected = false
-        isFocusAlarmFullScreenPresented = true
-        isCapturingPhotoProof = true
-        photoGraceSecondsRemaining = 20
-        start20SecondPhotoGraceTimer()
-    }
+    // MARK: - Live Camera Proof Submission
 
     /// Triggered from the Full-Screen Task Alarm when user taps "Take Proof Photo".
     func beginPhotoProofCaptureFromAlarm() {

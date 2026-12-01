@@ -145,14 +145,18 @@ struct FocusTabView: View {
                 }
                 .refreshable {
                     await focusManager.syncAllSources()
+                    FocusNudgeScheduler.shared.rescheduleFromStore()
                     sessionEngine.evaluateAutoStartSchedule()
+                    WidgetSyncCoordinator.syncSnapshotFromStore()
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
             .onAppear {
                 Task {
                     await focusManager.syncAllSources()
+                    FocusNudgeScheduler.shared.rescheduleFromStore()
                     sessionEngine.evaluateAutoStartSchedule()
+                    WidgetSyncCoordinator.syncSnapshotFromStore()
                 }
             }
             .sheet(isPresented: $showingNewTaskSheet) {
@@ -171,18 +175,19 @@ struct FocusTabView: View {
         }
     }
 
-    // MARK: - 1. Crisp Fixed-Height Top Header Bar (Strict 128×34pt Segmented Pill)
+    // MARK: - 1. Crisp Fixed-Height Top Header Bar (Never Truncates "Focus" on 390pt iPhones)
 
     private var topHeaderBar: some View {
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: 8) {
             Text("Focus")
-                .font(.system(size: 28, weight: .bold, design: .rounded))
+                .font(.system(size: 24, weight: .bold, design: .rounded))
                 .foregroundStyle(Color.white)
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            // Compact Fixed-Dimension Day | Week Segmented Pill (Impossible to Stretch Vertically)
+            // Compact Fixed-Dimension Day | Week Segmented Pill (112×32pt)
             HStack(spacing: 0) {
                 ForEach(FocusViewMode.allCases, id: \.self) { mode in
                     let active = viewMode == mode
@@ -197,52 +202,54 @@ struct FocusTabView: View {
                             if active {
                                 Capsule()
                                     .fill(Color.white)
-                                    .frame(height: 28)
+                                    .frame(height: 26)
                                     .matchedGeometryEffect(id: "focusModePill", in: focusNS)
                             }
                             Text(mode.rawValue)
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                .font(.system(size: 11.5, weight: .bold, design: .rounded))
                                 .foregroundStyle(active ? DailyOSTheme.canvas : DailyOSTheme.eyebrow)
                                 .frame(maxWidth: .infinity)
-                                .frame(height: 28)
+                                .frame(height: 26)
                         }
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(3)
-            .frame(width: 128, height: 34)
+            .frame(width: 112, height: 32)
             .fixedSize(horizontal: true, vertical: true)
             .background(Color(hex: "#16161D"), in: Capsule())
             .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
 
-            // Quick Google Calendar Filter Icon (only when Google Calendar is connected)
-            if googleAuth.isConnected && googleAuth.syncGoogleCalendarEnabled {
-                FrostedCircleButton(
-                    icon: "line.3.horizontal.decrease.circle",
-                    size: 36,
-                    tint: DailyOSTheme.skyGlow
-                ) {
-                    showingGoogleCalendarPicker = true
+            HStack(spacing: 6) {
+                // Quick Google Calendar Filter Icon (only when Google Calendar is connected)
+                if googleAuth.isConnected && googleAuth.syncGoogleCalendarEnabled {
+                    FrostedCircleButton(
+                        icon: "line.3.horizontal.decrease.circle",
+                        size: 32,
+                        tint: DailyOSTheme.skyGlow
+                    ) {
+                        showingGoogleCalendarPicker = true
+                    }
                 }
-            }
 
-            // Quick-Launch Deep Work Timer Button (36×36pt)
-            FrostedCircleButton(
-                icon: "timer",
-                size: 36,
-                tint: sessionEngine.isTrackingDeepWork
-                    ? DailyOSTheme.emerald
-                    : (sessionEngine.hasLiveSession ? DailyOSTheme.solarAccent : DailyOSTheme.skyGlow)
-            ) {
-                sessionEngine.shouldPresentTimerSheet = true
-            }
+                // Quick-Launch Deep Work Timer Button (32×32pt)
+                FrostedCircleButton(
+                    icon: "timer",
+                    size: 32,
+                    tint: sessionEngine.isTrackingDeepWork
+                        ? DailyOSTheme.emerald
+                        : (sessionEngine.hasLiveSession ? DailyOSTheme.solarAccent : DailyOSTheme.skyGlow)
+                ) {
+                    sessionEngine.shouldPresentTimerSheet = true
+                }
 
-            // Quick Add Task Button (36×36pt)
-            FrostedCircleButton(icon: "plus", size: 36, tint: Color.white) {
-                newTaskInitialDate = selectedDate
-                newTaskInitialStartTime = nil
-                showingNewTaskSheet = true
+                // Quick Add Task Button (32×32pt)
+                FrostedCircleButton(icon: "plus", size: 32, tint: Color.white) {
+                    newTaskInitialDate = selectedDate
+                    newTaskInitialStartTime = nil
+                    showingNewTaskSheet = true
+                }
             }
         }
         .frame(height: 44)
@@ -275,12 +282,7 @@ struct FocusTabView: View {
                     }
                 }
 
-            // C. Active Calendar Accountability Banner (only when voluntary check-in proof is active)
-            if let active = focusManager.activeFocusBlock {
-                activeAccountabilityBanner(active)
-            }
-
-            // D. Unified Chronological Schedule (Timed Tasks + Selected Google Calendar + Google Tasks) + Anytime
+            // C. Unified Chronological Schedule (Timed Tasks + Selected Google Calendar + Google Tasks) + Anytime
             if dayTasks.isEmpty && daySynced.isEmpty {
                 emptyDayCard
                     .padding(.top, 4)
@@ -340,7 +342,6 @@ struct FocusTabView: View {
                                             editingTask = task
                                         }
                                     },
-                                    onToggleWorkMode: { toggleTaskWorkMode(task) },
                                     onTogglePhotoProof: { togglePhotoProof(for: task) },
                                     onPlayTimer: { launchAnytimeTimer(for: task) },
                                     onTapReschedule: { enterRescheduleMode(for: task) }
@@ -380,12 +381,12 @@ struct FocusTabView: View {
                                 let now = Date()
                                 let calKey = CalendarPhotoProofStore.stableKey(for: block)
                                 let completionKey = CalendarEventCompletionStore.eventKey(for: block)
-                                let isOptedIn = CalendarPhotoProofStore.isEnabled(forKey: calKey)
-                                let isDone = calendarCompletions.isCompleted(eventKey: completionKey)
                                 let isWork = calendarWorkMode.isWorkSession(block)
+                                let isOptedIn = isWork && CalendarPhotoProofStore.isEnabled(forKey: calKey)
+                                let isDone = calendarCompletions.isCompleted(eventKey: completionKey)
                                 let workedMins = calendarCompletions.workedMinutes(forKey: completionKey)
                                 let wasStarted = calendarCompletions.wasStarted(forKey: completionKey)
-                                let isLiveBlock = isWork && (sessionEngine.activeSession?.id == block.id || focusManager.activeFocusBlock?.id == block.id)
+                                let isLiveBlock = isWork && sessionEngine.activeSession?.id == block.id
                                 let isBlockInActiveWindow = block.startDate <= now && now < block.endDate
 
                                 SyncedFocusBlockRow(
@@ -396,20 +397,16 @@ struct FocusTabView: View {
                                     workedMinutes: workedMins,
                                     wasStarted: wasStarted,
                                     isPhotoProofEnabled: isOptedIn,
-                                    proofRecord: PhotoProofLogStore.record(for: calKey),
+                                    proofRecord: PhotoProofLogStore.record(for: calKey) ?? PhotoProofLogStore.record(for: block.id),
                                     onToggleComplete: {
                                         toggleSyncedBlockCompletion(block, calKey: calKey, completionKey: completionKey, isWork: isWork)
                                     },
                                     onTapCard: {
-                                        if isLiveBlock {
+                                        if isLiveBlock && isWork {
                                             sessionEngine.shouldPresentTimerSheet = true
                                         } else if isWork && isBlockInActiveWindow && !isDone {
                                             launchWorkTimer(for: block, isOptedIn: isOptedIn)
                                         }
-                                    },
-                                    onToggleWorkMode: {
-                                        calendarWorkMode.setWorkSession(!isWork, for: block)
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     },
                                     onTogglePhotoProof: {
                                         toggleCalendarPhotoProof(for: block, key: calKey, currentlyEnabled: isOptedIn)
@@ -419,8 +416,7 @@ struct FocusTabView: View {
                                 .transition(.dailyCardSpring)
                                 .contextMenu {
                                     Button {
-                                        calendarWorkMode.setWorkSession(!isWork, for: block)
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        setSyncedBlockWorkMode(block, isWork: !isWork)
                                     } label: {
                                         Label(
                                             isWork ? "Set as Regular Task" : "Set as Work Session",
@@ -471,7 +467,6 @@ struct FocusTabView: View {
                                         editingTask = task
                                     }
                                 },
-                                onToggleWorkMode: { toggleTaskWorkMode(task) },
                                 onTogglePhotoProof: { togglePhotoProof(for: task) },
                                 onPlayTimer: { launchAnytimeTimer(for: task) },
                                 onTapReschedule: { enterRescheduleMode(for: task) }
@@ -479,6 +474,14 @@ struct FocusTabView: View {
                             .staggeredEntrance(index: idx)
                             .transition(.dailyCardSpring)
                             .contextMenu {
+                                Button {
+                                    setTaskWorkMode(task, isWork: !task.isWorkSession)
+                                } label: {
+                                    Label(
+                                        task.isWorkSession ? "Set as Regular Task" : "Set as Work Session",
+                                        systemImage: task.isWorkSession ? "calendar" : "bolt.fill"
+                                    )
+                                }
                                 Button { moveTaskToTomorrow(task) } label: {
                                     Label("Move to Tomorrow", systemImage: "arrow.right.circle")
                                 }
@@ -857,40 +860,6 @@ struct FocusTabView: View {
         .ambientCard(accent: DailyOSTheme.skyGlow, cornerRadius: 22, washOpacity: 0.06)
     }
 
-    private func activeAccountabilityBanner(_ block: FocusBlockDisplayItem) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(block.title)
-                    .font(.system(size: 14, weight: .bold, design: .rounded))
-                    .foregroundStyle(Color.white)
-                    .lineLimit(1)
-                Text(focusManager.checkInPhaseLabel)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(focusManager.isCurrentBlockCleared ? DailyOSTheme.emerald : DailyOSTheme.solarAccent)
-            }
-            Spacer()
-            if !focusManager.isCurrentBlockCleared {
-                Button {
-                    focusManager.openVoluntaryProofCapture(for: block)
-                } label: {
-                    Label("Proof", systemImage: "camera.fill")
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
-                        .foregroundStyle(Color.black)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(DailyOSTheme.solarAccent, in: Capsule())
-                }
-                .buttonStyle(MidnightPressButtonStyle())
-            }
-        }
-        .padding(12)
-        .ambientCard(
-            accent: focusManager.isCurrentBlockCleared ? DailyOSTheme.emerald : DailyOSTheme.solarAccent,
-            cornerRadius: 16,
-            washOpacity: 0.10
-        )
-    }
-
     // MARK: - Task Actions
 
     private func toggleTaskCompletion(_ task: FocusTaskItem) {
@@ -911,10 +880,12 @@ struct FocusTabView: View {
             }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         } else {
+            FocusNudgeScheduler.shared.unacknowledge(taskID: taskID)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
         try? modelContext.save()
         SharedModelContainer.shared.save()
+        FocusNudgeScheduler.shared.rescheduleFromStore()
         sessionEngine.evaluateAutoStartSchedule()
         WidgetSyncCoordinator.syncSnapshotFromStore()
     }
@@ -926,36 +897,70 @@ struct FocusTabView: View {
         let nowDone = calendarCompletions.toggle(eventKey: completionKey, dayKey: block.dayKey)
         if nowDone {
             PhotoProofScheduler.shared.cancelProofs(for: calKey)
+            PhotoProofScheduler.shared.cancelProofs(for: block.id)
             FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: block.id)
             if sessionEngine.activeSession?.id == block.id {
                 sessionEngine.endCurrentSession(markDismissedIfScheduled: true)
             }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         } else {
+            FocusNudgeScheduler.shared.unacknowledge(taskID: block.id)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
+        FocusNudgeScheduler.shared.rescheduleFromStore()
         sessionEngine.evaluateAutoStartSchedule()
-    }
-
-    private func toggleTaskWorkMode(_ task: FocusTaskItem) {
-        setTaskWorkMode(task, isWork: !task.isWorkSession)
+        WidgetSyncCoordinator.syncSnapshotFromStore()
     }
 
     private func setTaskWorkMode(_ task: FocusTaskItem, isWork: Bool) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let taskID = task.id.uuidString
         withAnimation(ProMotionSpring.glide) {
             task.isWorkSession = isWork
+            if !isWork {
+                task.requiresPhotoProof = false
+            }
         }
         try? modelContext.save()
         SharedModelContainer.shared.save()
 
-        let todayTasks = SharedModelContainer.shared.fetchFocusTasks(dayKey: HabitItem.dateKey())
-        FocusNudgeScheduler.shared.rescheduleUpcomingNudges(
-            tasks: todayTasks,
-            calendarBlocks: focusManager.upcomingBlocks
-        )
-        sessionEngine.evaluateAutoStartSchedule()
-        WidgetSyncCoordinator.syncSnapshotFromStore()
+        if !isWork {
+            let endDate = task.startTime?.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
+            sessionEngine.teardownWorkSessionSwitchedToRegular(
+                taskID: taskID,
+                title: task.title,
+                startDate: task.startTime,
+                endDate: endDate
+            )
+        } else {
+            sessionEngine.resetDismissalForRescheduledTask(taskID: taskID)
+            FocusNudgeScheduler.shared.rescheduleFromStore()
+            sessionEngine.evaluateAutoStartSchedule()
+            WidgetSyncCoordinator.syncSnapshotFromStore()
+        }
+    }
+
+    private func setSyncedBlockWorkMode(_ block: FocusBlockDisplayItem, isWork: Bool) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let calKey = CalendarPhotoProofStore.stableKey(for: block)
+        if !isWork {
+            CalendarPhotoProofStore.setEnabled(false, forKey: calKey)
+            calendarWorkMode.setWorkSession(false, for: block)
+            sessionEngine.teardownWorkSessionSwitchedToRegular(
+                taskID: block.id,
+                alternatePhotoProofKey: calKey,
+                title: block.title,
+                startDate: block.startDate,
+                endDate: block.endDate
+            )
+            focusManager.refreshScheduleLocally(notifyExternalCoordinators: false)
+        } else {
+            calendarWorkMode.setWorkSession(true, for: block)
+            sessionEngine.resetDismissalForRescheduledTask(taskID: block.id)
+            FocusNudgeScheduler.shared.rescheduleFromStore()
+            sessionEngine.evaluateAutoStartSchedule()
+            WidgetSyncCoordinator.syncSnapshotFromStore()
+        }
     }
 
     private func enterRescheduleMode(for task: FocusTaskItem) {
@@ -969,74 +974,87 @@ struct FocusTabView: View {
     }
 
     private func togglePhotoProof(for task: FocusTaskItem) {
+        let taskID = task.id.uuidString
+        // Strict Work-Only Guard: Regular tasks NEVER allow Photo Proof!
+        guard task.isWorkSession else {
+            task.requiresPhotoProof = false
+            try? modelContext.save()
+            SharedModelContainer.shared.save()
+            PhotoProofScheduler.shared.cancelProofs(for: taskID)
+            PhotoProofLogStore.clearRecord(for: taskID)
+            photoProofScheduler.logRevision += 1
+            return
+        }
+
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         task.requiresPhotoProof.toggle()
         try? modelContext.save()
         SharedModelContainer.shared.save()
 
-        let taskID = task.id.uuidString
         if task.requiresPhotoProof {
             PhotoProofScheduler.shared.ensureNotificationAuthorization()
-            if let scheduledStart = task.startTime {
-                PhotoProofScheduler.shared.scheduleProofs(
-                    taskID: taskID,
-                    taskTitle: task.title,
-                    taskNotes: task.notes,
-                    taskStart: scheduledStart,
-                    durationMinutes: task.durationMinutes
-                )
-            } else {
-                PhotoProofLogStore.markArmed(taskID: taskID)
-                photoProofScheduler.logRevision += 1
-            }
+            PhotoProofLogStore.markArmed(taskID: taskID)
+            photoProofScheduler.logRevision += 1
+            // If this Work session is already active & started, arm Photo Proof immediately;
+            // otherwise Photo Proof arms cleanly once the user starts the Work session.
+            sessionEngine.updateActiveSessionPhotoProof(taskID: taskID, enabled: true)
         } else {
             PhotoProofScheduler.shared.cancelProofs(for: taskID)
             PhotoProofLogStore.clearRecord(for: taskID)
             photoProofScheduler.logRevision += 1
+            sessionEngine.updateActiveSessionPhotoProof(taskID: taskID, enabled: false)
         }
     }
 
     private func toggleCalendarPhotoProof(for block: FocusBlockDisplayItem, key: String, currentlyEnabled: Bool) {
+        // Strict Work-Only Guard: Regular calendar events NEVER allow Photo Proof!
+        guard calendarWorkMode.isWorkSession(block) else {
+            CalendarPhotoProofStore.setEnabled(false, forKey: key)
+            PhotoProofScheduler.shared.cancelProofs(for: key)
+            PhotoProofScheduler.shared.cancelProofs(for: block.id)
+            PhotoProofLogStore.clearRecord(for: key)
+            PhotoProofLogStore.clearRecord(for: block.id)
+            photoProofScheduler.logRevision += 1
+            return
+        }
+
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let next = !currentlyEnabled
         CalendarPhotoProofStore.setEnabled(next, forKey: key)
         if next {
             PhotoProofScheduler.shared.ensureNotificationAuthorization()
-            PhotoProofScheduler.shared.scheduleProofs(
-                taskID: key,
-                taskTitle: block.title,
-                taskNotes: block.notes,
-                taskStart: block.startDate,
-                durationMinutes: max(5, Int(round(block.durationMinutes)))
-            )
+            PhotoProofLogStore.markArmed(taskID: key)
+            photoProofScheduler.logRevision += 1
+            sessionEngine.updateActiveSessionPhotoProof(taskID: block.id, enabled: true)
         } else {
             PhotoProofScheduler.shared.cancelProofs(for: key)
+            PhotoProofScheduler.shared.cancelProofs(for: block.id)
             PhotoProofLogStore.clearRecord(for: key)
+            PhotoProofLogStore.clearRecord(for: block.id)
             photoProofScheduler.logRevision += 1
+            sessionEngine.updateActiveSessionPhotoProof(taskID: block.id, enabled: false)
         }
     }
 
     private func moveTaskToTomorrow(_ task: FocusTaskItem) {
         let base = HabitItem.date(from: task.dayKey) ?? selectedDate
         if let nextDay = cal.date(byAdding: .day, value: 1, to: base) {
-            FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: task.id.uuidString)
+            let taskID = task.id.uuidString
+            FocusNudgeScheduler.shared.cancelAllPendingAndDelivered(for: taskID)
+            PhotoProofScheduler.shared.cancelProofs(for: taskID)
             task.dayKey = HabitItem.dateKey(for: nextDay)
             if let oldStart = task.startTime,
                let shiftedStart = cal.date(byAdding: .day, value: 1, to: oldStart) {
                 task.startTime = shiftedStart
-                if task.requiresPhotoProof {
-                    PhotoProofScheduler.shared.scheduleProofs(
-                        taskID: task.id.uuidString,
-                        taskTitle: task.title,
-                        taskNotes: task.notes,
-                        taskStart: shiftedStart,
-                        durationMinutes: task.durationMinutes
-                    )
-                }
+            }
+            if !task.isWorkSession {
+                task.requiresPhotoProof = false
             }
             try? modelContext.save()
             SharedModelContainer.shared.save()
+            FocusNudgeScheduler.shared.rescheduleFromStore()
             sessionEngine.evaluateAutoStartSchedule()
+            WidgetSyncCoordinator.syncSnapshotFromStore()
             if task.syncToGoogleCalendar {
                 Task { await GoogleCalendarService.pushTask(task) }
             }
@@ -1056,7 +1074,9 @@ struct FocusTabView: View {
         modelContext.delete(task)
         try? modelContext.save()
         SharedModelContainer.shared.save()
+        FocusNudgeScheduler.shared.rescheduleFromStore()
         sessionEngine.evaluateAutoStartSchedule()
+        WidgetSyncCoordinator.syncSnapshotFromStore()
         if let linkedEventID {
             Task { await GoogleCalendarService.deleteLinkedEvent(eventID: linkedEventID) }
         }
@@ -1075,7 +1095,7 @@ struct FocusTabView: View {
             taskNotes: task.notes,
             startDate: start,
             endDate: end,
-            requiresPhotoProof: task.requiresPhotoProof,
+            requiresPhotoProof: task.isWorkSession && task.requiresPhotoProof,
             openTimerSheet: true
         )
     }
@@ -1087,13 +1107,14 @@ struct FocusTabView: View {
             title: task.title,
             minutes: task.durationMinutes,
             taskID: task.id.uuidString,
-            requiresPhotoProof: task.requiresPhotoProof,
+            requiresPhotoProof: task.isWorkSession && task.requiresPhotoProof,
             taskNotes: task.notes
         )
         sessionEngine.shouldPresentTimerSheet = true
     }
 
     private func launchWorkTimer(for block: FocusBlockDisplayItem, isOptedIn: Bool) {
+        guard calendarWorkMode.isWorkSession(block) else { return }
         let now = Date()
         guard block.startDate <= now && now < block.endDate else { return }
 
@@ -1185,7 +1206,6 @@ private struct FocusTaskCardRow: View {
     let proofRecord: PhotoProofTaskRecord?
     let onToggleComplete: () -> Void
     let onTapCard: () -> Void
-    let onToggleWorkMode: () -> Void
     let onTogglePhotoProof: () -> Void
     let onPlayTimer: () -> Void
     let onTapReschedule: () -> Void
@@ -1337,31 +1357,28 @@ private struct FocusTaskCardRow: View {
                                 .padding(.vertical, 4)
                                 .background(DailyOSTheme.emerald.opacity(0.16), in: Capsule())
                         } else if task.startTime != nil {
-                            Button(action: onToggleWorkMode) {
-                                HStack(spacing: 3) {
-                                    if task.isWorkSession {
-                                        Image(systemName: "bolt.fill")
-                                            .font(.system(size: 8.5, weight: .black))
-                                    }
-                                    Text(task.isWorkSession ? "WORK" : "REG")
-                                        .font(.system(size: 9.5, weight: .black, design: .rounded))
-                                        .tracking(0.5)
+                            HStack(spacing: 3) {
+                                if task.isWorkSession {
+                                    Image(systemName: "bolt.fill")
+                                        .font(.system(size: 8.5, weight: .black))
                                 }
-                                .foregroundStyle(task.isWorkSession ? Color(hex: "#F59E0B") : DailyOSTheme.eyebrow)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3.5)
-                                .background(
-                                    task.isWorkSession ? Color(hex: "#F59E0B").opacity(0.16) : DailyOSTheme.inputSurface,
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().stroke(
-                                        task.isWorkSession ? Color(hex: "#F59E0B").opacity(0.45) : DailyOSTheme.hairline,
-                                        lineWidth: 0.8
-                                    )
-                                )
+                                Text(task.isWorkSession ? "WORK" : "REG")
+                                    .font(.system(size: 9.5, weight: .black, design: .rounded))
+                                    .tracking(0.5)
                             }
-                            .buttonStyle(.plain)
+                            .foregroundStyle(task.isWorkSession ? Color(hex: "#F59E0B") : DailyOSTheme.eyebrow)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                task.isWorkSession ? Color(hex: "#F59E0B").opacity(0.16) : DailyOSTheme.inputSurface,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().stroke(
+                                    task.isWorkSession ? Color(hex: "#F59E0B").opacity(0.45) : DailyOSTheme.hairline,
+                                    lineWidth: 0.8
+                                )
+                            )
                         }
 
                         if !task.trimmedLocation.isEmpty && !isMissedWork {
@@ -1379,7 +1396,7 @@ private struct FocusTaskCardRow: View {
                             .overlay(Capsule().stroke(DailyOSTheme.hairline, lineWidth: 1))
                         }
 
-                        if task.requiresPhotoProof && !isMissedWork {
+                        if task.isWorkSession && task.requiresPhotoProof && !isMissedWork {
                             PhotoProofStatusBadge(record: proofRecord)
                         }
                     }
@@ -1389,7 +1406,7 @@ private struct FocusTaskCardRow: View {
             }
             .buttonStyle(.plain)
 
-            // Right Controls: Red RESCHEDULE Pill if Missed Work; otherwise Camera Toggle (+ Play on Anytime)
+            // Right Controls: Red RESCHEDULE Pill if Missed Work; otherwise Work-Only Camera Toggle (+ Play on Anytime)
             if isMissedWork {
                 Button(action: onTapReschedule) {
                     Text("RESCHEDULE")
@@ -1403,7 +1420,7 @@ private struct FocusTaskCardRow: View {
                 .buttonStyle(MidnightPressButtonStyle())
             } else {
                 HStack(spacing: 7) {
-                    if task.isWorkSession || task.startTime == nil {
+                    if task.isWorkSession {
                         Button(action: onTogglePhotoProof) {
                             Image(systemName: task.requiresPhotoProof ? "camera.fill" : "camera")
                                 .font(.system(size: 12, weight: .semibold))
@@ -1509,7 +1526,6 @@ private struct SyncedFocusBlockRow: View {
     let proofRecord: PhotoProofTaskRecord?
     let onToggleComplete: () -> Void
     let onTapCard: () -> Void
-    let onToggleWorkMode: () -> Void
     let onTogglePhotoProof: () -> Void
 
     @State private var burstTrigger: Int = 0
@@ -1662,31 +1678,28 @@ private struct SyncedFocusBlockRow: View {
                                 .padding(.vertical, 3.5)
                                 .background(Self.missedRed.opacity(0.18), in: Capsule())
                         } else {
-                            Button(action: onToggleWorkMode) {
-                                HStack(spacing: 3) {
-                                    if isWorkSession {
-                                        Image(systemName: "bolt.fill")
-                                            .font(.system(size: 8.5, weight: .black))
-                                    }
-                                    Text(isWorkSession ? "WORK" : "REG")
-                                        .font(.system(size: 9.5, weight: .black, design: .rounded))
-                                        .tracking(0.5)
+                            HStack(spacing: 3) {
+                                if isWorkSession {
+                                    Image(systemName: "bolt.fill")
+                                        .font(.system(size: 8.5, weight: .black))
                                 }
-                                .foregroundStyle(isWorkSession ? Color(hex: "#F59E0B") : DailyOSTheme.eyebrow)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3.5)
-                                .background(
-                                    isWorkSession ? Color(hex: "#F59E0B").opacity(0.16) : DailyOSTheme.inputSurface,
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().stroke(
-                                        isWorkSession ? Color(hex: "#F59E0B").opacity(0.45) : DailyOSTheme.hairline,
-                                        lineWidth: 0.8
-                                    )
-                                )
+                                Text(isWorkSession ? "WORK" : "REG")
+                                    .font(.system(size: 9.5, weight: .black, design: .rounded))
+                                    .tracking(0.5)
                             }
-                            .buttonStyle(.plain)
+                            .foregroundStyle(isWorkSession ? Color(hex: "#F59E0B") : DailyOSTheme.eyebrow)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                isWorkSession ? Color(hex: "#F59E0B").opacity(0.16) : DailyOSTheme.inputSurface,
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().stroke(
+                                    isWorkSession ? Color(hex: "#F59E0B").opacity(0.45) : DailyOSTheme.hairline,
+                                    lineWidth: 0.8
+                                )
+                            )
                         }
 
                         Text(compactSourceTag)

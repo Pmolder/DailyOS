@@ -1,6 +1,6 @@
 import SwiftUI
-import Combine
 import UIKit
+import AudioToolbox
 
 /// Stage 3 of 3 • Morning Activation Checklist (High-Luminance Solar-Orange Max-Brightness Theme).
 /// Runs immediately after Stage-2 Brain Game finishes: alarm stays silent during the countdown
@@ -15,14 +15,15 @@ struct Stage3WakeChecklistView: View {
     @State private var checkedIndices: Set<Int> = []
     @State private var remainingSeconds: Int
     @State private var didEscalatePenalty: Bool = false
+    @State private var hasInitializedSession: Bool = false
     @State private var burstTriggers: [Int: Int] = [:]
     @State private var shimmerTrigger: Int = 0
+    @State private var mainTimerTask: Task<Void, Never>? = nil
 
-    // Optional built-in 30s mini light-exposure timer per eligible item
+    // Dedicated 30s mini bright-light exposure timer per eligible item
     @State private var activeLightTimerIndex: Int? = nil
     @State private var lightSecondsLeft: Int = 30
-
-    private let secondTick = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    @State private var lightTimerTask: Task<Void, Never>? = nil
 
     init(
         items: [String],
@@ -31,12 +32,13 @@ struct Stage3WakeChecklistView: View {
         onDeadlineExpired: @escaping () -> Void,
         onCompleteAll: @escaping () -> Void
     ) {
+        let safeLimit = max(1, timeLimitSeconds)
         self.items = items
-        self.timeLimitSeconds = max(30, timeLimitSeconds)
+        self.timeLimitSeconds = safeLimit
         self.totalStages = totalStages
         self.onDeadlineExpired = onDeadlineExpired
         self.onCompleteAll = onCompleteAll
-        _remainingSeconds = State(initialValue: max(30, timeLimitSeconds))
+        _remainingSeconds = State(initialValue: safeLimit)
     }
 
     private var allItemsChecked: Bool {
@@ -109,13 +111,15 @@ struct Stage3WakeChecklistView: View {
                         )
                         .rotationEffect(.degrees(-90))
                         .frame(width: 136, height: 136)
-                        .animation(ProMotionSpring.ringFill, value: timerProgress)
+                        .animation(.easeInOut(duration: 0.45), value: timerProgress)
+                        .animation(ProMotionSpring.ringFill, value: allItemsChecked)
 
                     VStack(spacing: 2) {
                         Text(allItemsChecked ? "READY" : formattedCountdown)
                             .font(.system(size: allItemsChecked ? 28 : 34, weight: .black, design: .rounded))
                             .monospacedDigit()
                             .contentTransition(.numericText(countsDown: true))
+                            .animation(.easeInOut(duration: 0.35), value: remainingSeconds)
                             .foregroundStyle(allItemsChecked ? DailyOSTheme.emerald : Color.white)
 
                         Text("\(checkedIndices.count) / \(items.count) DONE")
@@ -157,6 +161,7 @@ struct Stage3WakeChecklistView: View {
                 // Final Turn Alarm Off CTA (Unlocked When All Items Checked)
                 Button {
                     guard allItemsChecked else { return }
+                    stopAllTimers()
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     onCompleteAll()
                 } label: {
@@ -189,33 +194,118 @@ struct Stage3WakeChecklistView: View {
                 .padding(.bottom, 18)
             }
         }
-        .onReceive(secondTick) { _ in
-            // 1. Optional 30s bright-light mini timer
-            if let lightIdx = activeLightTimerIndex {
-                if lightSecondsLeft > 1 {
-                    lightSecondsLeft -= 1
-                } else {
-                    lightSecondsLeft = 0
-                    activeLightTimerIndex = nil
-                    if !checkedIndices.contains(lightIdx) {
-                        toggleCheck(at: lightIdx)
-                    }
-                }
+        .onAppear {
+            if !hasInitializedSession {
+                hasInitializedSession = true
+                remainingSeconds = max(1, timeLimitSeconds)
+                didEscalatePenalty = false
             }
+            startMainCountdownTimer()
+        }
+        .onDisappear {
+            stopAllTimers()
+        }
+    }
 
-            // 2. Main Stage-3 deadline guard
-            guard !allItemsChecked else { return }
-            if remainingSeconds > 1 {
-                remainingSeconds -= 1
-            } else {
-                remainingSeconds = 0
-                if !didEscalatePenalty {
-                    didEscalatePenalty = true
-                    UINotificationFeedbackGenerator().notificationOccurred(.error)
-                    onDeadlineExpired()
+    // MARK: - Live Main 2-Minute Countdown & Dedicated 30s Bright-Light Timer
+
+    @MainActor
+    private func startMainCountdownTimer() {
+        mainTimerTask?.cancel()
+        guard remainingSeconds > 0 else { return }
+
+        mainTimerTask = Task { @MainActor in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled else { break }
+                guard !allItemsChecked else { continue }
+
+                if remainingSeconds > 1 {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        remainingSeconds -= 1
+                    }
+                } else {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        remainingSeconds = 0
+                    }
+                    if !didEscalatePenalty {
+                        didEscalatePenalty = true
+                        UINotificationFeedbackGenerator().notificationOccurred(.error)
+                        onDeadlineExpired()
+                    }
+                    break
                 }
             }
         }
+    }
+
+    @MainActor
+    private func stopMainCountdownTimer() {
+        mainTimerTask?.cancel()
+        mainTimerTask = nil
+    }
+
+    @MainActor
+    private func startLightTimer(for index: Int) {
+        lightTimerTask?.cancel()
+        lightSecondsLeft = 30
+        activeLightTimerIndex = index
+
+        lightTimerTask = Task { @MainActor in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, activeLightTimerIndex == index else { break }
+
+                if lightSecondsLeft > 1 {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        lightSecondsLeft -= 1
+                    }
+                } else {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        lightSecondsLeft = 0
+                    }
+                    completeLightTimer(for: index)
+                    break
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func stopLightTimer() {
+        lightTimerTask?.cancel()
+        lightTimerTask = nil
+        activeLightTimerIndex = nil
+        lightSecondsLeft = 30
+    }
+
+    @MainActor
+    private func completeLightTimer(for index: Int) {
+        lightTimerTask?.cancel()
+        lightTimerTask = nil
+        activeLightTimerIndex = nil
+
+        // Single crisp vibration + success haptic (never loops/repeats)
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+
+        if !checkedIndices.contains(index) {
+            markItemChecked(at: index, playDefaultHaptic: false)
+        }
+    }
+
+    @MainActor
+    private func stopAllTimers() {
+        stopMainCountdownTimer()
+        stopLightTimer()
     }
 
     private func supportsLightMiniTimer(_ text: String) -> Bool {
@@ -229,7 +319,8 @@ struct Stage3WakeChecklistView: View {
         let hasMiniTimer = supportsLightMiniTimer(title) && !isChecked
         let isLightTimerRunning = activeLightTimerIndex == index
 
-        return HStack(spacing: 14) {
+        return HStack(spacing: 12) {
+            // Left tap zone: checklist row toggle (never wraps the 30s pill button)
             Button {
                 toggleCheck(at: index)
             } label: {
@@ -265,34 +356,54 @@ struct Stage3WakeChecklistView: View {
             }
             .buttonStyle(.plain)
 
-            // Optional 30s Bright-Light Mini Tap-Timer Pill
+            // Independent right sibling Button: 30s Bright-Light Mini Tap-Timer Pill
             if hasMiniTimer {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     if isLightTimerRunning {
-                        activeLightTimerIndex = nil
+                        stopLightTimer()
                     } else {
-                        lightSecondsLeft = 30
-                        activeLightTimerIndex = index
+                        startLightTimer(for: index)
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isLightTimerRunning ? "pause.fill" : "sun.max.fill")
-                            .font(.system(size: 10, weight: .bold))
+                    HStack(spacing: 5) {
+                        Image(systemName: isLightTimerRunning ? "sun.max.fill" : "timer")
+                            .font(.system(size: 11, weight: .bold))
                         Text(isLightTimerRunning ? "\(lightSecondsLeft)s" : "30s")
-                            .font(.system(size: 12, weight: .black, design: .rounded))
+                            .font(.system(size: 13, weight: .black, design: .rounded))
                             .monospacedDigit()
                             .contentTransition(.numericText(countsDown: true))
+                            .animation(.easeInOut(duration: 0.2), value: lightSecondsLeft)
                     }
                     .foregroundStyle(isLightTimerRunning ? SolarTheme.obsidian : SolarTheme.solarGold)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
                     .background(
-                        isLightTimerRunning ? SolarTheme.solarGold : SolarTheme.solarGold.opacity(0.18),
+                        isLightTimerRunning
+                            ? AnyShapeStyle(
+                                LinearGradient(
+                                    colors: [SolarTheme.solarCore, SolarTheme.solarGold],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            : AnyShapeStyle(SolarTheme.solarGold.opacity(0.18)),
                         in: Capsule()
                     )
+                    .overlay(
+                        Capsule().stroke(
+                            isLightTimerRunning ? SolarTheme.solarGold : SolarTheme.solarGold.opacity(0.45),
+                            lineWidth: 1.2
+                        )
+                    )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(MidnightPressButtonStyle())
+                .accessibilityLabel(
+                    isLightTimerRunning
+                        ? "Bright light timer \(lightSecondsLeft) seconds remaining"
+                        : "Start 30 second bright light timer"
+                )
             }
         }
         .padding(.horizontal, 16)
@@ -300,24 +411,39 @@ struct Stage3WakeChecklistView: View {
         .background(Color(hex: "#08080A"), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(isChecked ? DailyOSTheme.emerald.opacity(0.65) : Color.white.opacity(0.14), lineWidth: 1.2)
+                .stroke(
+                    isChecked
+                        ? DailyOSTheme.emerald.opacity(0.65)
+                        : (isLightTimerRunning ? SolarTheme.solarGold.opacity(0.75) : Color.white.opacity(0.14)),
+                    lineWidth: 1.2
+                )
         )
     }
 
+    @MainActor
     private func toggleCheck(at index: Int) {
         if checkedIndices.contains(index) {
             checkedIndices.remove(index)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         } else {
-            checkedIndices.insert(index)
-            if activeLightTimerIndex == index {
-                activeLightTimerIndex = nil
-            }
-            burstTriggers[index] = (burstTriggers[index] ?? 0) + 1
-            UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+            markItemChecked(at: index, playDefaultHaptic: true)
+        }
+    }
 
-            if checkedIndices.count >= items.count {
-                shimmerTrigger += 1
+    @MainActor
+    private func markItemChecked(at index: Int, playDefaultHaptic: Bool) {
+        checkedIndices.insert(index)
+        if activeLightTimerIndex == index {
+            stopLightTimer()
+        }
+        burstTriggers[index] = (burstTriggers[index] ?? 0) + 1
+        if playDefaultHaptic {
+            UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        }
+
+        if checkedIndices.count >= items.count {
+            shimmerTrigger += 1
+            if playDefaultHaptic {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             }
         }

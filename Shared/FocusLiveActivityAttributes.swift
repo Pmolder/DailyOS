@@ -54,6 +54,10 @@ struct FocusActivityAttributes: ActivityAttributes {
         var pausedAt: Date?
         var workedMinutes: Int
         var nextTaskSummary: String?
+        var nextTaskTitle: String?
+        var nextTaskStartTime: String?
+        var isRegularTask: Bool
+        var timeRangeLabel: String
 
         init(
             startDate: Date,
@@ -63,7 +67,11 @@ struct FocusActivityAttributes: ActivityAttributes {
             totalDurationMinutes: Int = 45,
             pausedAt: Date? = nil,
             workedMinutes: Int = 0,
-            nextTaskSummary: String? = nil
+            nextTaskSummary: String? = nil,
+            nextTaskTitle: String? = nil,
+            nextTaskStartTime: String? = nil,
+            isRegularTask: Bool = false,
+            timeRangeLabel: String = ""
         ) {
             self.startDate = startDate
             self.endDate = endDate
@@ -73,11 +81,16 @@ struct FocusActivityAttributes: ActivityAttributes {
             self.pausedAt = pausedAt
             self.workedMinutes = max(0, workedMinutes)
             self.nextTaskSummary = nextTaskSummary
+            self.nextTaskTitle = nextTaskTitle
+            self.nextTaskStartTime = nextTaskStartTime
+            self.isRegularTask = isRegularTask
+            self.timeRangeLabel = timeRangeLabel
         }
 
         enum CodingKeys: String, CodingKey {
             case startDate, endDate, isPaused, remainingSecondsWhenPaused, totalDurationMinutes, pausedAt
             case workedMinutes, nextTaskSummary
+            case nextTaskTitle, nextTaskStartTime, isRegularTask, timeRangeLabel
         }
 
         init(from decoder: Decoder) throws {
@@ -90,6 +103,62 @@ struct FocusActivityAttributes: ActivityAttributes {
             pausedAt = try c.decodeIfPresent(Date.self, forKey: .pausedAt)
             workedMinutes = try c.decodeIfPresent(Int.self, forKey: .workedMinutes) ?? 0
             nextTaskSummary = try c.decodeIfPresent(String.self, forKey: .nextTaskSummary)
+            nextTaskTitle = try c.decodeIfPresent(String.self, forKey: .nextTaskTitle)
+            nextTaskStartTime = try c.decodeIfPresent(String.self, forKey: .nextTaskStartTime)
+            isRegularTask = try c.decodeIfPresent(Bool.self, forKey: .isRegularTask) ?? false
+            timeRangeLabel = try c.decodeIfPresent(String.self, forKey: .timeRangeLabel) ?? ""
+        }
+
+        /// Resolves structured next-task title and untruncatable start time (e.g. `"07:00"`),
+        /// supporting both the dedicated v4.6.2 fields and legacy `"Next: Title · 07:00"` summaries.
+        var resolvedNextTask: (title: String, startTime: String?)? {
+            if let rawTitle = nextTaskTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTitle.isEmpty {
+                let rawTime = nextTaskStartTime?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanTime = (rawTime?.isEmpty == false) ? rawTime : nil
+                return (rawTitle, cleanTime)
+            }
+
+            guard let rawSummary = nextTaskSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawSummary.isEmpty else {
+                return nil
+            }
+
+            let hadNextPrefix: Bool
+            var body = rawSummary
+            if body.lowercased().hasPrefix("next:") {
+                hadNextPrefix = true
+                body = String(body.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                hadNextPrefix = false
+            }
+
+            if let sepRange = body.range(of: " · ", options: .backwards) {
+                let titlePart = String(body[..<sepRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let timePart = String(body[sepRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !titlePart.isEmpty {
+                    return (titlePart, timePart.isEmpty ? nil : timePart)
+                }
+            }
+
+            if hadNextPrefix && !body.isEmpty {
+                return (body, nil)
+            }
+
+            return nil
+        }
+
+        /// Clean static scheduled window (e.g. `"06:15–07:00"`), falling back to `startDate`/`endDate`.
+        var resolvedTimeRangeLabel: String {
+            let trimmed = timeRangeLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = TimeZone.current
+            f.dateFormat = "HH:mm"
+            return "\(f.string(from: startDate))–\(f.string(from: endDate))"
         }
     }
 

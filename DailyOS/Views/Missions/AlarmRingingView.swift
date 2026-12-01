@@ -111,8 +111,9 @@ struct AlarmRingingView: View {
             restoreScreenBrightnessIfNeeded()
         }
         .onReceive(uiTickTimer) { _ in
-            updateClockText()
-            if stage == .stage1Physical {
+            if stage == .ringingGate {
+                updateClockText()
+            } else if stage == .stage1Physical {
                 tickStage1Timers()
             }
         }

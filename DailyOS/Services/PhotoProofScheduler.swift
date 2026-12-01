@@ -242,17 +242,34 @@ final class PhotoProofScheduler: ObservableObject {
             }
     }
 
-    // MARK: - PiP Pill Center Indicator (Non-Nil ONLY for Non-Randomized Fixed-Interval Check-Ins)
+    // MARK: - PiP Pill Center Indicator (NEVER Expose Hidden Random Check-In Times)
 
     func fixedIntervalMinutesUntilNextPhoto(for taskID: String) -> Int? {
-        let now = Date()
-        guard let next = scheduledQueue
-            .filter({ $0.taskID == taskID && !$0.isRandomized && $0.fireDate > now })
-            .sorted(by: { $0.fireDate < $1.fireDate })
-            .first else {
-            return nil
+        // Hidden-random Photo Proof NEVER exposes upcoming check-in timestamps anywhere in UI or PiP pill.
+        nil
+    }
+
+    // MARK: - Strict Work-Only Authorization Guard
+
+    func isTaskAllowedForPhotoProof(taskID: String) -> Bool {
+        if taskID.hasPrefix("adhoc_") {
+            return true
         }
-        return max(1, Int(ceil(next.fireDate.timeIntervalSince(now) / 60.0)))
+        let allTasks = SharedModelContainer.shared.fetchFocusTasks()
+        if let matchedTask = allTasks.first(where: { $0.id.uuidString == taskID }) {
+            return matchedTask.isWorkSession
+        }
+        let blocks = FocusAccountabilityManager.shared.upcomingBlocks
+        if let matchedBlock = blocks.first(where: { $0.id == taskID || CalendarPhotoProofStore.stableKey(for: $0) == taskID }) {
+            return CalendarWorkModeStore.shared.isWorkSession(matchedBlock)
+        }
+        return false
+    }
+
+    func hasScheduledOrActiveProofs(for taskID: String) -> Bool {
+        if activeCaptureRequest?.taskID == taskID { return true }
+        let now = Date()
+        return scheduledQueue.contains { $0.taskID == taskID && $0.fireDate > now }
     }
 
     // MARK: - Automatic Notification Permission Check
@@ -265,7 +282,7 @@ final class PhotoProofScheduler: ObservableObject {
         }
     }
 
-    // MARK: - Schedule Opted-In Task (T0 + 2m Initial Check + Fixed Recurring OR Hidden Random Mid-Task Check)
+    // MARK: - Schedule Opted-In WORK Task (Initial Check at startTime + initialPhotoMinutes + Hidden Random Spot-Checks)
 
     func scheduleProofs(
         taskID: String,
@@ -273,10 +290,24 @@ final class PhotoProofScheduler: ObservableObject {
         taskNotes: String = "",
         taskStart: Date,
         durationMinutes: Int,
+        isWorkSession: Bool = true,
         triggerInitialImmediatelyIfNow: Bool = false
     ) {
+        // Hard Work-Only Guard: NEVER schedule, arm, or fire Photo Proof for ANY Regular task!
+        guard isWorkSession, isTaskAllowedForPhotoProof(taskID: taskID) else {
+            cancelProofs(for: taskID)
+            return
+        }
+
         ensureNotificationAuthorization()
-        cancelProofs(for: taskID)
+        // Synchronously clear in-memory queue & active capture for this task BEFORE scheduling fresh check-ins,
+        // then remove only stale OS pending/delivered notifications preserving the brand-new checkInIDs (zero async race!).
+        scheduledQueue.removeAll { $0.taskID == taskID }
+        if activeCaptureRequest?.taskID == taskID {
+            AlarmAudioManager.shared.stopTaskEscalationRamp()
+            activeCaptureRequest = nil
+        }
+        FocusNudgeScheduler.shared.cancelExtra2MinNotifications(for: taskID)
         PhotoProofLogStore.markArmed(taskID: taskID)
         logRevision += 1
 
@@ -286,18 +317,17 @@ final class PhotoProofScheduler: ObservableObject {
         let captureSecs = PhotoProofSettings.photoCaptureSeconds
         let totalSecs = TimeInterval(max(5, durationMinutes) * 60)
         let now = Date()
-        let effectiveStart = max(taskStart, now)
         let taskEnd = taskStart.addingTimeInterval(totalSecs)
-        let effectiveEnd = max(taskEnd, now.addingTimeInterval(totalSecs))
 
-        guard effectiveEnd > now.addingTimeInterval(35) else { return }
+        guard taskEnd > now.addingTimeInterval(35) else {
+            cancelPendingCheckIns(forTaskID: taskID)
+            return
+        }
 
-        let isLongFixedIntervalTask = durationMinutes >= intervalMins
-
-        // 1. Initial Photo Check-In at T0 + initialPhotoMinutes (default 2 min after start)
+        // 1. Initial Photo Check-In fires strictly at `startTime + initialPhotoMinutes` (configured in Settings, e.g. 2 min)
         let initialCheckID = "init_\(UUID().uuidString.prefix(8))"
-        let desiredInitialFire = effectiveStart.addingTimeInterval(TimeInterval(initialMins * 60))
-        let maxAllowedInitial = effectiveEnd.addingTimeInterval(-TimeInterval(max(35, captureSecs)))
+        let desiredInitialFire = taskStart.addingTimeInterval(TimeInterval(initialMins * 60))
+        let maxAllowedInitial = taskEnd.addingTimeInterval(-TimeInterval(max(35, captureSecs)))
         let initialFireDate = min(desiredInitialFire, maxAllowedInitial)
 
         if initialFireDate > now.addingTimeInterval(2.0) {
@@ -307,119 +337,170 @@ final class PhotoProofScheduler: ObservableObject {
                 taskTitle: cleanTitle,
                 taskNotes: taskNotes,
                 isInitial: true,
-                isRandomized: !isLongFixedIntervalTask,
+                isRandomized: true,
                 fireDate: initialFireDate,
-                taskStart: effectiveStart,
-                taskEnd: effectiveEnd,
+                taskStart: taskStart,
+                taskEnd: taskEnd,
                 captureSeconds: captureSecs
             )
-        } else if triggerInitialImmediatelyIfNow {
+        } else if triggerInitialImmediatelyIfNow && now < maxAllowedInitial {
             activeCaptureRequest = ActivePhotoProofRequest(
                 id: initialCheckID,
                 taskID: taskID,
                 taskTitle: cleanTitle,
                 taskNotes: taskNotes,
                 isInitialCheck: true,
-                taskStart: effectiveStart,
-                taskEnd: effectiveEnd,
+                taskStart: taskStart,
+                taskEnd: taskEnd,
                 deadline: now.addingTimeInterval(TimeInterval(captureSecs))
             )
         }
 
-        // 2. Follow-Up Spot-Checks: Long Fixed-Interval vs Short Hidden Random
-        if isLongFixedIntervalTask {
-            scheduleRecurringChecks(
-                taskID: taskID,
-                taskTitle: cleanTitle,
-                taskNotes: taskNotes,
-                anchorDate: max(initialFireDate, now),
-                taskStart: effectiveStart,
-                taskEnd: effectiveEnd,
-                intervalMinutes: intervalMins,
-                captureSeconds: captureSecs
-            )
-        } else {
-            // 1 Hidden Uniformly Random Mid-Task Spot-Check (never exposed on pill or UI)
-            let earliest = initialFireDate.addingTimeInterval(60)
-            let latest = effectiveEnd.addingTimeInterval(-TimeInterval(max(60, captureSecs)))
+        // 2. Hidden Random Follow-Up Spot-Checks (NEVER exposed in UI or PiP pill)
+        scheduleHiddenRandomFollowUpChecks(
+            taskID: taskID,
+            taskTitle: cleanTitle,
+            taskNotes: taskNotes,
+            anchorDate: max(initialFireDate, now),
+            taskStart: taskStart,
+            taskEnd: taskEnd,
+            durationMinutes: durationMinutes,
+            intervalMinutes: intervalMins,
+            captureSeconds: captureSecs
+        )
 
-            let randomFireDate: Date
-            if earliest < latest {
-                let span = latest.timeIntervalSince(earliest)
-                randomFireDate = earliest.addingTimeInterval(Double.random(in: 0...span))
-            } else {
-                let fraction = Double.random(in: 0.45...0.80)
-                randomFireDate = effectiveStart.addingTimeInterval(effectiveEnd.timeIntervalSince(effectiveStart) * fraction)
-            }
-
-            if randomFireDate > initialFireDate.addingTimeInterval(30) && randomFireDate < effectiveEnd {
-                scheduleCheckIn(
-                    taskID: taskID,
-                    checkInID: "spot_\(UUID().uuidString.prefix(8))",
-                    taskTitle: cleanTitle,
-                    taskNotes: taskNotes,
-                    isInitial: false,
-                    isRandomized: true,
-                    fireDate: randomFireDate,
-                    taskStart: effectiveStart,
-                    taskEnd: effectiveEnd,
-                    captureSeconds: captureSecs
-                )
-            }
+        var preservedCheckInIDs = Set(scheduledQueue.filter { $0.taskID == taskID }.map(\.checkInID))
+        if let activeID = activeCaptureRequest?.id, activeCaptureRequest?.taskID == taskID {
+            preservedCheckInIDs.insert(activeID)
         }
+        cancelPendingCheckIns(forTaskID: taskID, preservingCheckInIDs: preservedCheckInIDs)
     }
 
     func handleInitialPhotoSubmitted(for request: ActivePhotoProofRequest) {
+        guard isTaskAllowedForPhotoProof(taskID: request.taskID) else {
+            cancelProofs(for: request.taskID)
+            return
+        }
+
+        // If hidden random follow-ups are already queued for this task, keep them intact.
+        // Only rebuild if empty (e.g., after an app restart/cold notification tap).
+        let now = Date()
+        let hasRemainingFollowUps = scheduledQueue.contains {
+            $0.taskID == request.taskID && !$0.isInitialCheck && $0.fireDate > now
+        }
+        guard request.isInitialCheck, !hasRemainingFollowUps else { return }
+
         let intervalMins = PhotoProofSettings.photoIntervalMinutes
         let captureSecs = PhotoProofSettings.photoCaptureSeconds
-        let totalDurationMins = Int(round(request.taskEnd.timeIntervalSince(request.taskStart) / 60.0))
+        let totalDurationMins = max(5, Int(round(request.taskEnd.timeIntervalSince(request.taskStart) / 60.0)))
 
-        guard request.isInitialCheck, totalDurationMins >= intervalMins else { return }
-
-        cancelPendingCheckIns(forTaskID: request.taskID)
-        scheduleRecurringChecks(
+        scheduleHiddenRandomFollowUpChecks(
             taskID: request.taskID,
             taskTitle: request.taskTitle,
             taskNotes: request.taskNotes,
-            anchorDate: Date(),
+            anchorDate: now,
             taskStart: request.taskStart,
             taskEnd: request.taskEnd,
+            durationMinutes: totalDurationMins,
             intervalMinutes: intervalMins,
             captureSeconds: captureSecs
         )
     }
 
-    private func scheduleRecurringChecks(
+    /// Divides remaining task duration after the initial check-in into windows of `photoIntervalMinutes` (default 30m)
+    /// and picks a HIDDEN random timestamp inside each span (at least 5 min after previous check-in and at least 3 min before `endDate`).
+    /// For tasks shorter than `photoIntervalMinutes` (e.g. 20-min Work task), schedules 1 hidden random spot-check between initial check-in and `endDate - 3 min`.
+    private func scheduleHiddenRandomFollowUpChecks(
         taskID: String,
         taskTitle: String,
         taskNotes: String,
         anchorDate: Date,
         taskStart: Date,
         taskEnd: Date,
+        durationMinutes: Int,
         intervalMinutes: Int,
         captureSeconds: Int
     ) {
-        let step = TimeInterval(intervalMinutes * 60)
-        var cursor = anchorDate.addingTimeInterval(step)
-        let cutoff = taskEnd.addingTimeInterval(-120)
-        var index = 1
+        let now = Date()
+        let minGapAfterPrevious: TimeInterval = 5 * 60 // at least 5 min after previous check-in
+        let hardLatest = taskEnd.addingTimeInterval(-3 * 60) // at least 3 min before endDate
+        guard hardLatest > anchorDate.addingTimeInterval(60) else { return }
 
-        while cursor <= cutoff && index <= 8 {
-            if cursor > Date().addingTimeInterval(10) {
+        if durationMinutes < intervalMinutes {
+            // Short Work task (< photoIntervalMinutes, e.g. 20-min Work task):
+            // 1 hidden random spot-check between initial check-in and `endDate - 3 min`
+            let preferredEarliest = anchorDate.addingTimeInterval(minGapAfterPrevious)
+            let fallbackEarliest = anchorDate.addingTimeInterval(60)
+            let earliest = preferredEarliest < hardLatest ? preferredEarliest : fallbackEarliest
+            guard earliest < hardLatest else { return }
+
+            let span = hardLatest.timeIntervalSince(earliest)
+            let randomFireDate = earliest.addingTimeInterval(Double.random(in: 0...span))
+            if randomFireDate > now.addingTimeInterval(2.0) && randomFireDate <= hardLatest {
                 scheduleCheckIn(
                     taskID: taskID,
-                    checkInID: "rec\(index)_\(UUID().uuidString.prefix(6))",
+                    checkInID: "spot_\(UUID().uuidString.prefix(8))",
                     taskTitle: taskTitle,
                     taskNotes: taskNotes,
                     isInitial: false,
-                    isRandomized: false,
-                    fireDate: cursor,
+                    isRandomized: true,
+                    fireDate: randomFireDate,
                     taskStart: taskStart,
                     taskEnd: taskEnd,
                     captureSeconds: captureSeconds
                 )
             }
-            cursor = cursor.addingTimeInterval(step)
+            return
+        }
+
+        // Standard / Long Work task (>= photoIntervalMinutes):
+        // Divide remaining duration after initial check-in into consecutive `photoIntervalMinutes` spans
+        // and pick 1 hidden random timestamp inside each span (>= 5m after previous, <= endDate - 3m).
+        let windowSpan = TimeInterval(max(10, intervalMinutes) * 60)
+        var windowStart = anchorDate
+        var previousFireDate = anchorDate
+        var index = 1
+
+        while windowStart < hardLatest && index <= 12 {
+            let windowEnd = min(windowStart.addingTimeInterval(windowSpan), taskEnd)
+            let earliest = max(windowStart, previousFireDate.addingTimeInterval(minGapAfterPrevious))
+            let latest = min(windowEnd, hardLatest)
+
+            if earliest < latest {
+                let span = latest.timeIntervalSince(earliest)
+                let randomFireDate = earliest.addingTimeInterval(Double.random(in: 0...span))
+                if randomFireDate > now.addingTimeInterval(2.0) {
+                    scheduleCheckIn(
+                        taskID: taskID,
+                        checkInID: "rnd\(index)_\(UUID().uuidString.prefix(6))",
+                        taskTitle: taskTitle,
+                        taskNotes: taskNotes,
+                        isInitial: false,
+                        isRandomized: true,
+                        fireDate: randomFireDate,
+                        taskStart: taskStart,
+                        taskEnd: taskEnd,
+                        captureSeconds: captureSeconds
+                    )
+                }
+                previousFireDate = randomFireDate
+            } else if earliest <= hardLatest && earliest <= windowEnd && earliest > now.addingTimeInterval(2.0) {
+                scheduleCheckIn(
+                    taskID: taskID,
+                    checkInID: "rnd\(index)_\(UUID().uuidString.prefix(6))",
+                    taskTitle: taskTitle,
+                    taskNotes: taskNotes,
+                    isInitial: false,
+                    isRandomized: true,
+                    fireDate: earliest,
+                    taskStart: taskStart,
+                    taskEnd: taskEnd,
+                    captureSeconds: captureSeconds
+                )
+                previousFireDate = earliest
+            }
+
+            windowStart = windowStart.addingTimeInterval(windowSpan)
             index += 1
         }
     }
@@ -555,6 +636,12 @@ final class PhotoProofScheduler: ObservableObject {
             let item = scheduledQueue.remove(at: idx)
             firedCheckInIDs.insert(item.checkInID)
 
+            // Strict Work-Only Guard: NEVER fire Photo Proof if task was switched to Regular!
+            guard isTaskAllowedForPhotoProof(taskID: item.taskID) else {
+                cancelProofs(for: item.taskID)
+                return
+            }
+
             // Cancel backup banners if DailyOS is foreground OR PiP pill is actively alerting in solid RED
             if FocusPiPManager.shared.isPiPActive || UIApplication.shared.applicationState == .active {
                 cancelNotificationsForCheckIn(checkInID: item.checkInID)
@@ -588,6 +675,12 @@ final class PhotoProofScheduler: ObservableObject {
         firedCheckInIDs.insert(checkInID)
         scheduledQueue.removeAll { $0.checkInID == checkInID }
         cancelNotificationsForCheckIn(checkInID: checkInID)
+
+        // Strict Work-Only Guard: NEVER open PhotoProofCaptureSheet for a Regular task
+        guard isTaskAllowedForPhotoProof(taskID: taskID) else {
+            cancelProofs(for: taskID)
+            return true
+        }
 
         let taskNotes = (userInfo["taskNotes"] as? String) ?? ""
         let isInitial = (userInfo["isInitialCheck"] as? Bool) ?? false
@@ -631,19 +724,37 @@ final class PhotoProofScheduler: ObservableObject {
 
     func cancelProofs(for taskID: String) {
         scheduledQueue.removeAll { $0.taskID == taskID }
+        if activeCaptureRequest?.taskID == taskID {
+            AlarmAudioManager.shared.stopTaskEscalationRamp()
+            activeCaptureRequest = nil
+        }
+        FocusNudgeScheduler.shared.cancelExtra2MinNotifications(for: taskID)
         cancelPendingCheckIns(forTaskID: taskID)
     }
 
-    private func cancelPendingCheckIns(forTaskID taskID: String) {
+    private func cancelPendingCheckIns(forTaskID taskID: String, preservingCheckInIDs: Set<String> = []) {
         let prefix = "\(Self.identifierPrefix)\(taskID)_"
+        let preserveMarkers = preservingCheckInIDs.map { "_\($0)_" }
         center.getPendingNotificationRequests { [weak self] requests in
-            let ids = requests.map(\.identifier).filter { $0.hasPrefix(prefix) }
+            let ids = requests.map(\.identifier).filter { id in
+                guard id.hasPrefix(prefix) else { return false }
+                if !preserveMarkers.isEmpty && preserveMarkers.contains(where: { id.contains($0) }) {
+                    return false
+                }
+                return true
+            }
             if !ids.isEmpty {
                 self?.center.removePendingNotificationRequests(withIdentifiers: ids)
             }
         }
         center.getDeliveredNotifications { [weak self] notifications in
-            let ids = notifications.map(\.request.identifier).filter { $0.hasPrefix(prefix) }
+            let ids = notifications.map(\.request.identifier).filter { id in
+                guard id.hasPrefix(prefix) else { return false }
+                if !preserveMarkers.isEmpty && preserveMarkers.contains(where: { id.contains($0) }) {
+                    return false
+                }
+                return true
+            }
             if !ids.isEmpty {
                 self?.center.removeDeliveredNotifications(withIdentifiers: ids)
             }
@@ -735,6 +846,10 @@ final class PhotoProofScheduler: ObservableObject {
         taskStart: Date,
         taskEnd: Date
     ) {
+        guard isTaskAllowedForPhotoProof(taskID: taskID) else {
+            cancelProofs(for: taskID)
+            return
+        }
         scheduledQueue.removeAll { $0.taskID == taskID && $0.checkInID.hasPrefix("extra2m_") }
         let captureSecs = PhotoProofSettings.photoCaptureSeconds
         activeCaptureRequest = ActivePhotoProofRequest(

@@ -67,7 +67,7 @@ struct TaskEscalationSheet: View {
                             )
                             .scaleEffect(bellPulse ? 1.05 : 0.96)
 
-                        Image(systemName: escalation.requiresPhotoProof ? "camera.fill" : "bell.and.waves.left.and.right.fill")
+                        Image(systemName: "bell.and.waves.left.and.right.fill")
                             .font(.system(size: 36, weight: .semibold))
                             .foregroundStyle(DailyOSTheme.solarAccent)
                     }
@@ -113,9 +113,9 @@ struct TaskEscalationSheet: View {
                         sessionEngine.startTaskFromEscalation(escalation)
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: escalation.requiresPhotoProof ? "camera.fill" : "play.fill")
+                            Image(systemName: "play.fill")
                                 .font(.system(size: 15, weight: .bold))
-                            Text(escalation.requiresPhotoProof ? "Capture & Start" : "Start Task")
+                            Text("Start Work Session")
                                 .font(.system(size: 16, weight: .bold, design: .rounded))
                         }
                         .foregroundStyle(Color.black)

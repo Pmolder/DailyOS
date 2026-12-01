@@ -81,7 +81,10 @@ struct FocusTaskEditorSheet: View {
                                     tint: DailyOSTheme.indigoGlow
                                 ) {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    withAnimation(ProMotionSpring.glide) { isWorkSession = false }
+                                    withAnimation(ProMotionSpring.glide) {
+                                        isWorkSession = false
+                                        requiresPhotoProof = false
+                                    }
                                 }
                             }
                             .padding(4)
@@ -264,57 +267,62 @@ struct FocusTaskEditorSheet: View {
                             .ambientCard(cornerRadius: 18)
                         }
 
-                        // 5. SMART PHOTO PROOF OPT-IN
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("ACCOUNTABILITY").eyebrowStyle()
-
+                        // 5. SMART PHOTO PROOF OPT-IN (WORK SESSIONS ONLY) & GOOGLE CALENDAR SYNC
+                        if isWorkSession || (googleAuth.isConnected && googleAuth.syncGoogleCalendarEnabled) {
                             VStack(alignment: .leading, spacing: 8) {
-                                Toggle(isOn: $requiresPhotoProof) {
-                                    HStack(spacing: 10) {
-                                        Image(systemName: requiresPhotoProof ? "camera.fill" : "camera")
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(requiresPhotoProof ? DailyOSTheme.skyGlow : DailyOSTheme.eyebrow)
-                                            .frame(width: 30, height: 30)
-                                            .background(
-                                                (requiresPhotoProof ? DailyOSTheme.skyGlow : DailyOSTheme.eyebrow).opacity(0.14),
-                                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            )
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text("Photo Proof")
-                                                .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                                .foregroundStyle(Color.white)
-                                            let interval = PhotoProofSettings.photoIntervalMinutes
-                                            Text(durationMinutes >= interval ? "Every \(interval)m" : "Random check-in")
-                                                .font(.system(size: 11, weight: .medium, design: .rounded))
-                                                .foregroundStyle(DailyOSTheme.eyebrow)
+                                Text(isWorkSession ? "ACCOUNTABILITY" : "SYNC").eyebrowStyle()
+
+                                VStack(alignment: .leading, spacing: 8) {
+                                    if isWorkSession {
+                                        Toggle(isOn: $requiresPhotoProof) {
+                                            HStack(spacing: 10) {
+                                                Image(systemName: requiresPhotoProof ? "camera.fill" : "camera")
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundStyle(requiresPhotoProof ? DailyOSTheme.skyGlow : DailyOSTheme.eyebrow)
+                                                    .frame(width: 30, height: 30)
+                                                    .background(
+                                                        (requiresPhotoProof ? DailyOSTheme.skyGlow : DailyOSTheme.eyebrow).opacity(0.14),
+                                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    )
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text("Photo Proof")
+                                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                                        .foregroundStyle(Color.white)
+                                                    Text("Initial + hidden random spot-checks")
+                                                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                                                        .foregroundStyle(DailyOSTheme.eyebrow)
+                                                }
+                                            }
                                         }
+                                        .tint(DailyOSTheme.skyGlow)
+                                    }
+
+                                    if googleAuth.isConnected && googleAuth.syncGoogleCalendarEnabled {
+                                        if isWorkSession {
+                                            Divider().overlay(DailyOSTheme.hairline)
+                                        }
+
+                                        Toggle(isOn: $syncToGoogleCalendar) {
+                                            HStack(spacing: 10) {
+                                                Image(systemName: "g.circle.fill")
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundStyle(syncToGoogleCalendar ? DailyOSTheme.indigoGlow : DailyOSTheme.eyebrow)
+                                                    .frame(width: 30, height: 30)
+                                                    .background(
+                                                        (syncToGoogleCalendar ? DailyOSTheme.indigoGlow : DailyOSTheme.eyebrow).opacity(0.14),
+                                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    )
+                                                Text("Sync to Google Calendar")
+                                                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                                    .foregroundStyle(Color.white)
+                                            }
+                                        }
+                                        .tint(DailyOSTheme.indigoGlow)
                                     }
                                 }
-                                .tint(DailyOSTheme.skyGlow)
-
-                                if googleAuth.isConnected && googleAuth.syncGoogleCalendarEnabled {
-                                    Divider().overlay(DailyOSTheme.hairline)
-
-                                    Toggle(isOn: $syncToGoogleCalendar) {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: "g.circle.fill")
-                                                .font(.system(size: 14, weight: .semibold))
-                                                .foregroundStyle(syncToGoogleCalendar ? DailyOSTheme.indigoGlow : DailyOSTheme.eyebrow)
-                                                .frame(width: 30, height: 30)
-                                                .background(
-                                                    (syncToGoogleCalendar ? DailyOSTheme.indigoGlow : DailyOSTheme.eyebrow).opacity(0.14),
-                                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                                )
-                                            Text("Sync to Google Calendar")
-                                                .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                                .foregroundStyle(Color.white)
-                                        }
-                                    }
-                                    .tint(DailyOSTheme.indigoGlow)
-                                }
+                                .padding(14)
+                                .ambientCard(accent: (isWorkSession && requiresPhotoProof) ? DailyOSTheme.skyGlow : nil, cornerRadius: 16, washOpacity: 0.08)
                             }
-                            .padding(14)
-                            .ambientCard(accent: requiresPhotoProof ? DailyOSTheme.skyGlow : nil, cornerRadius: 16, washOpacity: 0.08)
                         }
 
                         // 6. NOTES (Optional)
@@ -340,10 +348,15 @@ struct FocusTaskEditorSheet: View {
                                 let taskID = existingTask.id.uuidString
                                 PhotoProofScheduler.shared.cancelProofs(for: taskID)
                                 FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: taskID)
+                                if FocusAutoSessionEngine.shared.activeSession?.id == taskID {
+                                    FocusAutoSessionEngine.shared.endCurrentSession(markDismissedIfScheduled: true)
+                                }
                                 modelContext.delete(existingTask)
                                 try? modelContext.save()
                                 SharedModelContainer.shared.save()
+                                FocusNudgeScheduler.shared.rescheduleFromStore()
                                 FocusAutoSessionEngine.shared.evaluateAutoStartSchedule()
+                                WidgetSyncCoordinator.syncSnapshotFromStore()
                                 if let linkedID {
                                     Task { await GoogleCalendarService.deleteLinkedEvent(eventID: linkedID) }
                                 }
@@ -461,7 +474,7 @@ struct FocusTaskEditorSheet: View {
             }
             durationMinutes = task.durationMinutes
             isWorkSession = task.isWorkSession
-            requiresPhotoProof = task.requiresPhotoProof
+            requiresPhotoProof = task.isWorkSession && task.requiresPhotoProof
             syncToGoogleCalendar = task.syncToGoogleCalendar
         } else {
             selectedDate = initialDate
@@ -514,6 +527,9 @@ struct FocusTaskEditorSheet: View {
         let key = HabitItem.dateKey(for: selectedDate)
         let resolvedStart: Date? = hasSpecificTime ? combine(date: selectedDate, time: startTime) : nil
 
+        let wasWorkSession = existingTask?.isWorkSession ?? false
+        let effectiveRequiresPhotoProof = isWorkSession && requiresPhotoProof
+
         let savedTask: FocusTaskItem
         if let task = existingTask {
             task.title = cleanTitle
@@ -523,7 +539,7 @@ struct FocusTaskEditorSheet: View {
             task.startTime = resolvedStart
             task.durationMinutes = durationMinutes
             task.isWorkSession = isWorkSession
-            task.requiresPhotoProof = requiresPhotoProof
+            task.requiresPhotoProof = effectiveRequiresPhotoProof
             task.syncToGoogleCalendar = syncToGoogleCalendar
             savedTask = task
         } else {
@@ -534,7 +550,7 @@ struct FocusTaskEditorSheet: View {
                 dayKey: key,
                 startTime: resolvedStart,
                 durationMinutes: durationMinutes,
-                requiresPhotoProof: requiresPhotoProof,
+                requiresPhotoProof: effectiveRequiresPhotoProof,
                 isWorkSession: isWorkSession,
                 syncToGoogleCalendar: syncToGoogleCalendar
             )
@@ -546,30 +562,44 @@ struct FocusTaskEditorSheet: View {
         try? modelContext.save()
         SharedModelContainer.shared.save()
 
-        if requiresPhotoProof, let scheduledStart = resolvedStart {
-            PhotoProofScheduler.shared.scheduleProofs(
+        if wasWorkSession && !isWorkSession {
+            // Instant teardown when switching Work -> Regular inside editor!
+            let endDate = resolvedStart?.addingTimeInterval(TimeInterval(max(5, durationMinutes) * 60))
+            FocusAutoSessionEngine.shared.teardownWorkSessionSwitchedToRegular(
                 taskID: savedTaskID,
-                taskTitle: cleanTitle,
-                taskNotes: cleanNotes,
-                taskStart: scheduledStart,
-                durationMinutes: durationMinutes
+                title: cleanTitle,
+                startDate: resolvedStart,
+                endDate: endDate
             )
-        } else if !requiresPhotoProof {
+        } else if effectiveRequiresPhotoProof {
+            PhotoProofScheduler.shared.ensureNotificationAuthorization()
+            PhotoProofLogStore.markArmed(taskID: savedTaskID)
+            PhotoProofScheduler.shared.logRevision += 1
+            // Arm immediately ONLY if this Work session is already running; otherwise arms cleanly when user taps Start.
+            FocusAutoSessionEngine.shared.updateActiveSessionPhotoProof(taskID: savedTaskID, enabled: true)
+        } else {
             PhotoProofScheduler.shared.cancelProofs(for: savedTaskID)
+            PhotoProofLogStore.clearRecord(for: savedTaskID)
+            PhotoProofScheduler.shared.logRevision += 1
+            FocusAutoSessionEngine.shared.updateActiveSessionPhotoProof(taskID: savedTaskID, enabled: false)
         }
 
         if syncToGoogleCalendar {
             Task { await GoogleCalendarService.pushTask(savedTask) }
         }
 
-        // Immediately re-arm notifications (even short-notice tasks!) and reload Lock Screen widget timelines
-        let allToday = SharedModelContainer.shared.fetchFocusTasks(dayKey: HabitItem.dateKey())
-        FocusNudgeScheduler.shared.rescheduleUpcomingNudges(
-            tasks: allToday,
-            calendarBlocks: FocusAccountabilityManager.shared.upcomingBlocks
-        )
-        FocusAutoSessionEngine.shared.evaluateAutoStartSchedule()
-        WidgetSyncCoordinator.syncSnapshotFromStore()
+        // Immediately re-arm notifications (today + tomorrow manual + Google/Apple Calendar) and reload widgets
+        if !wasWorkSession || isWorkSession {
+            if isWorkSession {
+                FocusAutoSessionEngine.shared.resetDismissalForRescheduledTask(taskID: savedTaskID)
+            }
+            FocusNudgeScheduler.shared.rescheduleFromStore()
+            FocusAutoSessionEngine.shared.evaluateAutoStartSchedule()
+            if !isWorkSession {
+                FocusAutoSessionEngine.shared.syncRegularLiveActivityIfNeeded(force: true)
+            }
+            WidgetSyncCoordinator.syncSnapshotFromStore()
+        }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 }

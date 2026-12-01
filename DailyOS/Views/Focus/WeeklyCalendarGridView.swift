@@ -486,31 +486,30 @@ struct WeeklyCalendarGridView: View {
         task.wasStarted = false
         task.workedMinutes = 0
         task.earlyFinishReason = nil
+        if !task.isWorkSession {
+            task.requiresPhotoProof = false
+        }
 
         try? modelContext.save()
         SharedModelContainer.shared.save()
 
         sessionEngine.resetDismissalForRescheduledTask(taskID: taskID)
+        PhotoProofScheduler.shared.cancelProofs(for: taskID)
 
-        if task.requiresPhotoProof {
-            PhotoProofScheduler.shared.scheduleProofs(
-                taskID: taskID,
-                taskTitle: task.title,
-                taskNotes: task.notes,
-                taskStart: newStart,
-                durationMinutes: task.durationMinutes
-            )
+        if task.isWorkSession && task.requiresPhotoProof {
+            PhotoProofScheduler.shared.ensureNotificationAuthorization()
+            PhotoProofLogStore.markArmed(taskID: taskID)
+            PhotoProofScheduler.shared.logRevision += 1
+        } else {
+            PhotoProofLogStore.clearRecord(for: taskID)
+            PhotoProofScheduler.shared.logRevision += 1
         }
 
         if task.syncToGoogleCalendar {
             Task { await GoogleCalendarService.pushTask(task) }
         }
 
-        let allToday = SharedModelContainer.shared.fetchFocusTasks(dayKey: HabitItem.dateKey())
-        FocusNudgeScheduler.shared.rescheduleUpcomingNudges(
-            tasks: allToday,
-            calendarBlocks: FocusAccountabilityManager.shared.upcomingBlocks
-        )
+        FocusNudgeScheduler.shared.rescheduleFromStore()
         sessionEngine.evaluateAutoStartSchedule()
         WidgetSyncCoordinator.syncSnapshotFromStore()
         UINotificationFeedbackGenerator().notificationOccurred(.success)

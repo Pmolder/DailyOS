@@ -192,6 +192,11 @@ final class FocusPiPManager: NSObject, ObservableObject {
         }
     }
 
+    /// Convenience alias for immediate PiP stop & teardown (e.g. Work -> Regular switch).
+    func stop() {
+        stopAndDisarmPiP()
+    }
+
     func stopAndDisarmPiP() {
         framePumpTimer?.invalidate()
         framePumpTimer = nil
@@ -408,28 +413,9 @@ final class FocusPiPManager: NSObject, ObservableObject {
         }
         ctx.restoreGState()
 
-        // 3. Center (ONLY when Photo Proof is ON & fixed non-randomized interval): Minimal camera glyph + pure minutes
+        // 3. Never expose upcoming random photo check-in times in the PiP pill
         UIGraphicsPushContext(ctx)
         defer { UIGraphicsPopContext() }
-
-        if let nextMins = snapshot.fixedIntervalMinutesUntilNextPhoto {
-            let subtleTint = UIColor.white.withAlphaComponent(0.52)
-            ctx.saveGState()
-            ctx.setStrokeColor(subtleTint.cgColor)
-            ctx.setLineWidth(3.5)
-            ctx.setLineJoin(.round)
-            let camBody = CGRect(x: 154, y: height * 0.48 - 13, width: 34, height: 26)
-            ctx.addPath(UIBezierPath(roundedRect: camBody, cornerRadius: 6).cgPath)
-            ctx.strokePath()
-            ctx.strokeEllipse(in: CGRect(x: camBody.midX - 6.5, y: camBody.midY - 6.5, width: 13, height: 13))
-            ctx.restoreGState()
-
-            let camNumAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 30, weight: .bold),
-                .foregroundColor: subtleTint
-            ]
-            "\(max(1, nextMins))".draw(in: CGRect(x: 198, y: height * 0.48 - 19, width: 72, height: 38), withAttributes: camNumAttr)
-        }
 
         // 4. Right: Pure Bold White Monospaced Numbers ONLY (`12 / 45`) — ZERO words!
         let numbersText = "\(max(0, snapshot.elapsedMinutes)) / \(max(1, snapshot.totalMinutes))"
@@ -635,7 +621,7 @@ extension FocusPiPManager: AVPictureInPictureControllerDelegate {
             if PhotoProofScheduler.shared.hasActiveCheckIn {
                 // Immediately route straight into PhotoProofCaptureSheet (already published as activeCaptureRequest)
                 FocusAutoSessionEngine.shared.shouldPresentTimerSheet = false
-            } else {
+            } else if FocusAutoSessionEngine.shared.hasLiveSession {
                 FocusAutoSessionEngine.shared.shouldPresentTimerSheet = true
             }
             completionHandler(true)
@@ -646,6 +632,10 @@ extension FocusPiPManager: AVPictureInPictureControllerDelegate {
 extension FocusPiPManager: AVPictureInPictureSampleBufferPlaybackDelegate {
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
         Task { @MainActor in
+            guard FocusAutoSessionEngine.shared.hasLiveSession else {
+                self.stopAndDisarmPiP()
+                return
+            }
             FocusAutoSessionEngine.shared.setActiveTracking(playing)
             self.playbackStateBox.isPaused = !playing
             pictureInPictureController.invalidatePlaybackState()

@@ -136,7 +136,9 @@ struct ContentView: View {
             alarmEngine.syncWithAlarms()
             focusManager.handleAppReopenCheck()
             await focusManager.syncAllSources()
-            sessionEngine.evaluateAutoStartSchedule()
+            FocusNudgeScheduler.shared.rescheduleFromStore()
+            sessionEngine.handleAppBecameActive()
+            WidgetSyncCoordinator.syncSnapshotFromStore()
             await DailyNotificationManager.shared.refreshScheduledNotifications()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
@@ -162,7 +164,8 @@ struct ContentView: View {
                 sessionEngine.handleAppBecameActive()
                 Task {
                     await focusManager.syncAllSources()
-                    sessionEngine.evaluateAutoStartSchedule()
+                    FocusNudgeScheduler.shared.rescheduleFromStore()
+                    sessionEngine.handleAppBecameActive()
                     WidgetSyncCoordinator.syncSnapshotFromStore()
                     await DailyNotificationManager.shared.refreshScheduledNotifications()
                 }

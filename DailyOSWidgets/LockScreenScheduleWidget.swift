@@ -40,16 +40,16 @@ struct LockScreenScheduleProvider: TimelineProvider {
             completion(placeholder(in: context))
             return
         }
+        let now = Date()
         let snap = WidgetBridge.loadSnapshot()
-        completion(makeEntry(at: Date(), blocks: snap.todayScheduleBlocks))
+        let blocks = Self.activeAndUpcomingBlocks(from: snap.todayScheduleBlocks, after: now)
+        completion(makeEntry(at: now, blocks: blocks))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<LockScreenScheduleEntry>) -> Void) {
         let now = Date()
         let snap = WidgetBridge.loadSnapshot()
-        let blocks = snap.todayScheduleBlocks
-            .filter { !$0.isCompleted && $0.endDate > now }
-            .sorted { $0.startDate < $1.startDate }
+        let blocks = Self.activeAndUpcomingBlocks(from: snap.todayScheduleBlocks, after: now)
 
         // Build exact zero-touch transition instants: now + every startDate & endDate in the next 24h
         let horizon = now.addingTimeInterval(24 * 3600)
@@ -63,14 +63,19 @@ struct LockScreenScheduleProvider: TimelineProvider {
             }
         }
 
-        // Deduplicate & sort transition dates (cap at 48 entries for iOS WidgetKit budget)
+        // Deduplicate & sort transition dates (cap safely at 48 entries for iOS WidgetKit budget)
         var uniqueDates: [Date] = []
         for d in instants.sorted() {
-            if let last = uniqueDates.last, abs(d.timeIntervalSince(last)) < 2.0 {
+            if let last = uniqueDates.last, abs(d.timeIntervalSince(last)) < 1.0 {
                 continue
             }
             uniqueDates.append(d)
             if uniqueDates.count >= 48 { break }
+        }
+
+        // When no transition exists yet, schedule a gentle 15-minute refresh check
+        if uniqueDates.count == 1 {
+            uniqueDates.append(now.addingTimeInterval(15 * 60))
         }
 
         let entries = uniqueDates.map { instant in
@@ -79,9 +84,24 @@ struct LockScreenScheduleProvider: TimelineProvider {
         completion(Timeline(entries: entries, policy: .atEnd))
     }
 
+    private static func activeAndUpcomingBlocks(
+        from rawBlocks: [WidgetScheduleBlock],
+        after referenceDate: Date
+    ) -> [WidgetScheduleBlock] {
+        rawBlocks
+            .filter { !$0.isCompleted && $0.endDate > referenceDate }
+            .sorted { lhs, rhs in
+                if lhs.startDate != rhs.startDate { return lhs.startDate < rhs.startDate }
+                return lhs.endDate < rhs.endDate
+            }
+    }
+
     private func makeEntry(at instant: Date, blocks: [WidgetScheduleBlock]) -> LockScreenScheduleEntry {
-        let active = blocks.first { !$0.isCompleted && $0.startDate <= instant && instant < $0.endDate }
-        let upcoming = blocks.filter { !$0.isCompleted && $0.startDate > instant }
+        // Exact Date comparisons only (never fragile day-key string filters)
+        let valid = blocks.filter { !$0.isCompleted && $0.endDate > instant }
+        let ongoing = valid.filter { $0.startDate <= instant && instant < $0.endDate }
+        let active = ongoing.first(where: \.isWorkSession) ?? ongoing.first
+        let upcoming = valid.filter { $0.startDate > instant }
 
         if let active {
             let next = upcoming.first(where: { $0.id != active.id })
@@ -110,6 +130,7 @@ struct LockScreenScheduleWidgetView: View {
     private func hhmm(_ date: Date) -> String {
         let f = DateFormatter()
         f.calendar = WidgetBridge.isoCalendar
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone.current
         f.dateFormat = "HH:mm"
         return f.string(from: date)
@@ -120,32 +141,43 @@ struct LockScreenScheduleWidgetView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2.5) {
             if let current = entry.currentBlock {
-                // Active block right now (NO ticking countdown on Regular OR static widget)
-                HStack(spacing: 4) {
-                    if current.isWorkSession {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 11, weight: .bold))
-                    }
-                    Text(current.title)
-                        .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                // Row 1: Active Regular (`[title] · 06:15–07:00`) or Active Work (`⚡ [title] · 13:30–14:30`)
+                HStack(spacing: 3) {
+                    Text(current.isWorkSession ? "⚡ \(current.title)" : current.title)
+                        .font(.system(size: 13, weight: .bold, design: .rounded))
                         .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(windowRange(current))
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .truncationMode(.tail)
+                        .layoutPriority(0)
+
+                    Text("· \(windowRange(current))")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .layoutPriority(1)
                 }
 
+                // Row 2: Untruncated `Next: [nextTitle] · [HH:mm]`
                 if let next = entry.nextBlock {
-                    Text("Next: \(next.title) · \(hhmm(next.startDate))")
-                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 3) {
+                        Text("Next: \(next.title)")
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(0)
+
+                        Text("· \(hhmm(next.startDate))")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
+                    }
                 } else {
                     Text("All clear next")
                         .font(.system(size: 11.5, weight: .medium, design: .rounded))
@@ -153,32 +185,36 @@ struct LockScreenScheduleWidgetView: View {
                         .lineLimit(1)
                 }
             } else if let next = entry.nextBlock {
-                // Between tasks
-                HStack(spacing: 4) {
-                    Text("Next: \(next.title)")
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(windowRange(next))
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                }
+                // Between tasks: Row 1 = `Next: [nextTitle]`, Row 2 = `07:00–07:30`, Row 3 (optional) = `Then: [title] · [HH:mm]`
+                Text(next.isWorkSession ? "Next: ⚡ \(next.title)" : "Next: \(next.title)")
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(windowRange(next))
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 if let thenBlock = entry.followingBlock {
-                    Text("Then: \(thenBlock.title) · \(hhmm(thenBlock.startDate))")
-                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else {
-                    Text("Free until \(hhmm(next.startDate))")
-                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 3) {
+                        Text("Then: \(thenBlock.title)")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(0)
+
+                        Text("· \(hhmm(thenBlock.startDate))")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
+                    }
                 }
             } else {
                 Text("DailyOS")
