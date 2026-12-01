@@ -126,7 +126,7 @@ final class FocusNudgeScheduler {
             guard !acknowledged.contains(block.id) else { continue }
             let calProofKey = CalendarPhotoProofStore.stableKey(for: block)
             let isWork = CalendarWorkModeStore.shared.isWorkSession(block)
-            let started = CalendarEventCompletionStore.shared.wasStarted(eventKey: compKey)
+            let started = CalendarEventCompletionStore.shared.wasStarted(forKey: compKey)
             entries.append(
                 TimedFocusEntry(
                     taskID: block.id,
