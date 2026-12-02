@@ -857,6 +857,7 @@ struct AlarmEditorView: View {
             alarm.stage3ChecklistItems = stage3ChecklistItems
             alarm.lastTriggeredMinuteKey = ""
             alarm.isEnabled = true
+            AlarmEngine.shared.clearAlarmDismissedForToday(alarmID: alarm.id)
         } else {
             let newAlarm = AlarmItem(
                 label: cleanLabel,

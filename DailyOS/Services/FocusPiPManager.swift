@@ -589,7 +589,7 @@ final class FocusPiPManager: NSObject, ObservableObject {
 
     private func deactivateMixAudioSessionIfIdle() {
         // Never deactivate if a morning Wake Alarm or Focus Warning audio is actively playing
-        if AlarmAudioManager.shared.isSilentKeepAliveRunning || AlarmAudioManager.shared.isFocusWarningActive {
+        if AlarmAudioManager.shared.isWakeSirenActive || AlarmAudioManager.shared.isFocusWarningActive {
             return
         }
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])

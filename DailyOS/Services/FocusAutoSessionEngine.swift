@@ -64,7 +64,14 @@ final class FocusAutoSessionEngine: ObservableObject {
         let returnDate: Date
     }
 
-    @Published private(set) var activeSession: LiveSession? = nil
+    @Published private(set) var activeSession: LiveSession? = nil {
+        didSet {
+            AlarmAudioManager.shared.recomputeIdleTimer()
+            if activeSession != nil {
+                resumeForegroundTimer()
+            }
+        }
+    }
     @Published private(set) var hasUserStarted: Bool = false
     @Published private(set) var isTrackingDeepWork: Bool = false
     @Published private(set) var remainingSeconds: Int = 45 * 60
@@ -93,11 +100,28 @@ final class FocusAutoSessionEngine: ObservableObject {
     }
 
     private init() {
+        resumeForegroundTimer()
+    }
+
+    func resumeForegroundTimer() {
+        guard tickCancellable == nil else { return }
         tickCancellable = Timer.publish(every: 1.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.handleSecondTick()
             }
+    }
+
+    func pauseBackgroundTimerIfIdle() {
+        guard activeSession == nil,
+              pendingExtra2MinReturns.isEmpty,
+              activeTaskEscalation == nil else {
+            return
+        }
+        tickCancellable?.cancel()
+        tickCancellable = nil
+        FocusPiPManager.shared.stopAndDisarmPiP()
+        AlarmAudioManager.shared.deactivateAudioSessionIfIdle()
     }
 
     // MARK: - Derived Display Values
@@ -1062,6 +1086,7 @@ final class FocusAutoSessionEngine: ObservableObject {
     /// and cancels remaining start/escalation notifications — OR if no Work session is active and a Regular task is ongoing,
     /// refreshes calm Regular Live Activity while keeping `FocusActiveTimerSheet` closed and `FocusPiPManager` OFF.
     func handleAppBecameActive() {
+        resumeForegroundTimer()
         evaluateAutoStartSchedule()
         if let current = activeSession, current.isScheduledWallClock, current.endDate > Date() {
             guard isScheduledTaskCurrentlyWorkSession(taskID: current.id) else {

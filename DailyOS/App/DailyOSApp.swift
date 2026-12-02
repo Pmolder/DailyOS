@@ -8,12 +8,15 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        application.isIdleTimerDisabled = false
         WavFileSynthesizer.ensureCustomSoundsInstalled()
         UNUserNotificationCenter.current().delegate = self
 
         Task { @MainActor in
+            UIApplication.shared.isIdleTimerDisabled = false
             NotificationScheduler.shared.registerNotificationCategories()
             AlarmEngine.shared.syncWithAlarms()
+            AlarmEngine.shared.checkForFiredUndismissedAlarm(triggeredByUserInteraction: false)
             FocusAccountabilityManager.shared.handleAppReopenCheck()
             DailyOSShortcutsProvider.updateAppShortcutParameters()
         }
@@ -36,9 +39,17 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
            let alarmUUID = UUID(uuidString: alarmIDString) {
             Task { @MainActor in
                 let alarms = SharedModelContainer.shared.fetchAlarms()
-                if let alarm = alarms.first(where: { $0.id == alarmUUID }),
-                   AlarmEngine.shared.activeRingingAlarm == nil {
-                    AlarmEngine.shared.triggerAlarm(alarm, forcePresent: false)
+                if let alarm = alarms.first(where: { $0.id == alarmUUID }) {
+                    let fireDate = alarm.mostRecentTriggerDate(at: Date()) ?? Date()
+                    let fireDayKey = HabitItem.dateKey(for: fireDate)
+                    if AlarmEngine.shared.isAlarmDismissed(alarmID: alarm.id, dayKey: fireDayKey) {
+                        NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: alarm.id)
+                        completionHandler([])
+                        return
+                    }
+                    if AlarmEngine.shared.activeRingingAlarm == nil {
+                        AlarmEngine.shared.checkForFiredUndismissedAlarm(triggeredByUserInteraction: false)
+                    }
                 }
                 if AlarmSuppressionState.shared.isAnyAlarmScreenActive {
                     completionHandler([])

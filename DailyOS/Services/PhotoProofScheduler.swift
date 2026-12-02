@@ -235,11 +235,22 @@ final class PhotoProofScheduler: ObservableObject {
     private var tickCancellable: AnyCancellable?
 
     private init() {
+        resumeForegroundTimer()
+    }
+
+    func resumeForegroundTimer() {
+        guard tickCancellable == nil else { return }
         tickCancellable = Timer.publish(every: 1.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.evaluateScheduledCheckIns()
             }
+    }
+
+    func pauseBackgroundTimerIfIdle() {
+        guard activeCaptureRequest == nil, scheduledQueue.isEmpty else { return }
+        tickCancellable?.cancel()
+        tickCancellable = nil
     }
 
     // MARK: - PiP Pill Center Indicator (NEVER Expose Hidden Random Check-In Times)
@@ -300,6 +311,7 @@ final class PhotoProofScheduler: ObservableObject {
         }
 
         ensureNotificationAuthorization()
+        resumeForegroundTimer()
         // Synchronously clear in-memory queue & active capture for this task BEFORE scheduling fresh check-ins,
         // then remove only stale OS pending/delivered notifications preserving the brand-new checkInIDs (zero async race!).
         scheduledQueue.removeAll { $0.taskID == taskID }

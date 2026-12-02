@@ -4,10 +4,37 @@ import Combine
 import SwiftData
 #if canImport(AlarmKit)
 import AlarmKit
+import AppIntents
 import SwiftUI
 
 @available(iOS 26.0, *)
 struct DailyOSAlarmMetadata: AlarmMetadata {}
+
+@available(iOS 26.0, *)
+struct StartWakeChallengeIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Start Challenge"
+    static var description = IntentDescription("Opens DailyOS straight into the Solar-Orange Wake Challenge.")
+    static var openAppWhenRun: Bool = true
+
+    @Parameter(title: "Alarm ID")
+    var alarmID: String
+
+    init(alarmID: String) {
+        self.alarmID = alarmID
+    }
+
+    init() {
+        self.alarmID = ""
+    }
+
+    func perform() async throws -> some IntentResult {
+        let targetID = alarmID
+        await MainActor.run {
+            AlarmEngine.shared.handleAlarmKitLaunch(alarmIDString: targetID)
+        }
+        return .result()
+    }
+}
 #endif
 
 struct QueuedNotificationSummary: Identifiable {
@@ -500,7 +527,7 @@ final class NotificationScheduler: ObservableObject {
 
                 let alert = AlarmPresentation.Alert(
                     title: LocalizedStringResource(stringLiteral: alarm.displayLabel),
-                    stopButton: AlarmButton(text: "Wake", textColor: .white, systemImageName: "sun.max.fill")
+                    stopButton: AlarmButton(text: "Start Challenge", textColor: .white, systemImageName: "sun.max.fill")
                 )
                 let attributes = AlarmAttributes(
                     presentation: AlarmPresentation(alert: alert),
@@ -511,6 +538,8 @@ final class NotificationScheduler: ObservableObject {
                     countdownDuration: nil,
                     schedule: schedule,
                     attributes: attributes,
+                    stopIntent: StartWakeChallengeIntent(alarmID: alarm.id.uuidString),
+                    secondaryIntent: nil,
                     sound: .default
                 )
                 _ = try await manager.schedule(id: alarm.id, configuration: config)
@@ -518,6 +547,15 @@ final class NotificationScheduler: ObservableObject {
                 // Graceful fallback: repeating UNCalendarNotificationTrigger + AlarmAudioManager remain active
                 print("[NotificationScheduler] AlarmKit fallback notice: \(error.localizedDescription)")
             }
+        }
+        #endif
+    }
+
+    /// Stops any active iOS 26 AlarmKit alert for `alarmID` once Stage 3 completes without deleting tomorrow's repeat.
+    func stopNativeAlarmKitIfActive(for alarmID: UUID) {
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            try? AlarmManager.shared.stop(id: alarmID)
         }
         #endif
     }
@@ -607,13 +645,22 @@ final class NotificationScheduler: ObservableObject {
             return
         }
 
-        // 2. Wake Alarm Notification Tap
+        // 2. Wake Alarm Notification Tap (launch AlarmRingingView immediately unless already dismissed today)
         if let alarmIDString = userInfo["alarmID"] as? String,
            let alarmUUID = UUID(uuidString: alarmIDString) {
             let alarms = SharedModelContainer.shared.fetchAlarms()
-            if let matchingAlarm = alarms.first(where: { $0.id == alarmUUID }),
-               AlarmEngine.shared.activeRingingAlarm == nil {
-                AlarmEngine.shared.triggerAlarm(matchingAlarm, forcePresent: true)
+            if let matchingAlarm = alarms.first(where: { $0.id == alarmUUID }) {
+                let fireDate = matchingAlarm.mostRecentTriggerDate(at: Date()) ?? Date()
+                let fireDayKey = HabitItem.dateKey(for: fireDate)
+                if AlarmEngine.shared.isAlarmDismissed(alarmID: matchingAlarm.id, dayKey: fireDayKey) {
+                    clearDeliveredAlarmNotifications(for: matchingAlarm.id)
+                    return
+                }
+                if AlarmEngine.shared.activeRingingAlarm == nil {
+                    AlarmEngine.shared.triggerAlarm(matchingAlarm, forcePresent: true, fireDayKey: fireDayKey)
+                }
+            } else {
+                AlarmEngine.shared.checkForFiredUndismissedAlarm(triggeredByUserInteraction: true)
             }
             return
         }

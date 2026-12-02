@@ -80,6 +80,7 @@ struct AlarmsListView: View {
                                             alarm.isEnabled = isOn
                                             if isOn {
                                                 alarm.lastTriggeredMinuteKey = ""
+                                                alarmEngine.clearAlarmDismissedForToday(alarmID: alarm.id)
                                             }
                                             SharedModelContainer.shared.save()
                                             alarmEngine.syncWithAlarms()
@@ -119,19 +120,20 @@ struct AlarmsListView: View {
     // MARK: - Solar Wake Engine Status Card
 
     private var solarEngineStatusCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let isArmed = alarmEngine.armedAlarmCount > 0
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Image(systemName: audioManager.isSilentKeepAliveRunning ? "sun.max.fill" : "moon.zzz.fill")
+                Image(systemName: isArmed ? "sun.max.fill" : "moon.zzz.fill")
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(audioManager.isSilentKeepAliveRunning ? DailyOSTheme.solarAccent : DailyOSTheme.eyebrow)
+                    .foregroundStyle(isArmed ? DailyOSTheme.solarAccent : DailyOSTheme.eyebrow)
                     .frame(width: 40, height: 40)
                     .background(
-                        (audioManager.isSilentKeepAliveRunning ? DailyOSTheme.solarAccent : DailyOSTheme.eyebrow).opacity(0.15),
+                        (isArmed ? DailyOSTheme.solarAccent : DailyOSTheme.eyebrow).opacity(0.15),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(audioManager.isSilentKeepAliveRunning
+                    Text(isArmed
                          ? "Solar Wake Armed"
                          : "Solar Wake Standby")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
@@ -148,14 +150,14 @@ struct AlarmsListView: View {
             }
 
             HStack(spacing: 8) {
-                curveBadge("0–30s", "Vib", DailyOSTheme.skyGlow)
-                curveBadge("30–60s", "1→15%", DailyOSTheme.solarAccent)
-                curveBadge("60–90s", "15→50%", Color(hex: "#FF6B6B"))
+                curveBadge("0–20s", "0→30%", DailyOSTheme.skyGlow)
+                curveBadge("20–50s", "30→70%", DailyOSTheme.solarAccent)
+                curveBadge("50–80s", "70→100%", Color(hex: "#FF6B6B"))
             }
         }
         .padding(16)
         .ambientCard(
-            accent: audioManager.isSilentKeepAliveRunning ? DailyOSTheme.solarAccent : nil,
+            accent: isArmed ? DailyOSTheme.solarAccent : nil,
             cornerRadius: 22,
             washOpacity: 0.085
         )

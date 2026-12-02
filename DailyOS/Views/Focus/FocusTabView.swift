@@ -2075,6 +2075,12 @@ struct FocusActiveTimerSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            AlarmAudioManager.shared.setFocusTimerSheetOpen(true)
+        }
+        .onDisappear {
+            AlarmAudioManager.shared.setFocusTimerSheetOpen(false)
+        }
         .animation(ProMotionSpring.glide, value: sessionEngine.completionOverlay)
         .animation(ProMotionSpring.glide, value: sessionEngine.isTrackingDeepWork)
         .sheet(isPresented: $showingFinishEarlySheet) {

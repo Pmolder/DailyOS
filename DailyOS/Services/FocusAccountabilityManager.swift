@@ -404,6 +404,18 @@ final class FocusAccountabilityManager: ObservableObject {
         tickTimer = timer
     }
 
+    func resumeForegroundTimer() {
+        if tickTimer == nil {
+            startLoopTimer()
+        }
+    }
+
+    func pauseBackgroundTimerIfIdle() {
+        guard !isFocusAlarmFullScreenPresented, !isCapturingPhotoProof else { return }
+        tickTimer?.invalidate()
+        tickTimer = nil
+    }
+
     private func tickFocusLoop() {
         let now = Date()
         evaluateActiveBlock(at: now)

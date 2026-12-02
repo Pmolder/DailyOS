@@ -22,15 +22,23 @@ final class AlarmEngine: ObservableObject {
 
     private var checkTimer: Timer?
     private var guidedAccessObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+    private var didBecomeActiveObserver: NSObjectProtocol?
+    private var willResignActiveObserver: NSObjectProtocol?
+    private var didEnterBackgroundObserver: NSObjectProtocol?
+    private var guidedAccessRecheckWorkItem: DispatchWorkItem?
+    private var activeRingingFireDayKey: String?
 
     private init() {
         WavFileSynthesizer.ensureCustomSoundsInstalled()
         isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+        UIApplication.shared.isIdleTimerDisabled = false
         observeGuidedAccessStatus()
+        observeAppLifecycle()
         startMonitoringClock()
     }
 
-    // MARK: - Guided Access Monitoring
+    // MARK: - Guided Access & App Lifecycle Monitoring
 
     private func observeGuidedAccessStatus() {
         guidedAccessObserver = NotificationCenter.default.addObserver(
@@ -39,7 +47,56 @@ final class AlarmEngine: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+                guard let self else { return }
+                self.isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+                if self.isGuidedAccessEnabled && UIApplication.shared.applicationState == .active {
+                    self.checkForFiredUndismissedAlarm(triggeredByUserInteraction: false)
+                }
+            }
+        }
+    }
+
+    private func observeAppLifecycle() {
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshGuidedAccessStatus()
+                self.startMonitoringClock()
+                self.checkForFiredUndismissedAlarm(triggeredByUserInteraction: false)
+            }
+        }
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshGuidedAccessStatus()
+                self.startMonitoringClock()
+                self.checkForFiredUndismissedAlarm(triggeredByUserInteraction: false)
+            }
+        }
+        willResignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pauseMonitoringClockForBackground()
+            }
+        }
+        didEnterBackgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pauseMonitoringClockForBackground()
             }
         }
     }
@@ -48,10 +105,29 @@ final class AlarmEngine: ObservableObject {
         isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
     }
 
-    // MARK: - Clock Monitoring & Synchronization
+    // MARK: - Per-Day Alarm Dismissal Persistence (`alarm_dismissed_<id>_<yyyy-MM-dd>`)
+
+    static func dismissedStorageKey(alarmID: UUID, dayKey: String) -> String {
+        "alarm_dismissed_\(alarmID.uuidString)_\(dayKey)"
+    }
+
+    func isAlarmDismissed(alarmID: UUID, dayKey: String) -> Bool {
+        UserDefaults.standard.bool(forKey: Self.dismissedStorageKey(alarmID: alarmID, dayKey: dayKey))
+    }
+
+    func markAlarmDismissed(alarmID: UUID, dayKey: String) {
+        UserDefaults.standard.set(true, forKey: Self.dismissedStorageKey(alarmID: alarmID, dayKey: dayKey))
+    }
+
+    func clearAlarmDismissedForToday(alarmID: UUID) {
+        let todayKey = HabitItem.dateKey(for: Date())
+        UserDefaults.standard.removeObject(forKey: Self.dismissedStorageKey(alarmID: alarmID, dayKey: todayKey))
+    }
+
+    // MARK: - Clock Monitoring & Synchronization (Zero Idle Overnight Audio or Timers)
 
     func startMonitoringClock() {
-        checkTimer?.invalidate()
+        guard checkTimer == nil else { return }
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.evaluateAlarmsTick()
@@ -59,6 +135,15 @@ final class AlarmEngine: ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         checkTimer = timer
+    }
+
+    func pauseMonitoringClockForBackground() {
+        guidedAccessRecheckWorkItem?.cancel()
+        guidedAccessRecheckWorkItem = nil
+        guard !isAlarmRinging else { return }
+        checkTimer?.invalidate()
+        checkTimer = nil
+        audioManager.stopSilentKeepAlive(reEnableIdleTimer: true)
     }
 
     func syncWithAlarms() {
@@ -71,13 +156,9 @@ final class AlarmEngine: ObservableObject {
             .compactMap { $0.nextTriggerDate(after: now) }
             .min()
 
+        // Never run silent overnight keep-alive audio or force isIdleTimerDisabled = true while waiting!
         if !isAlarmRinging && !audioManager.isFocusWarningActive {
-            if !enabledAlarms.isEmpty {
-                audioManager.startSilentKeepAliveIfNeeded()
-                audioManager.setIdleTimerDisabled(true)
-            } else {
-                audioManager.stopSilentKeepAlive(reEnableIdleTimer: true)
-            }
+            audioManager.stopSilentKeepAlive(reEnableIdleTimer: true)
         }
 
         Task {
@@ -85,7 +166,86 @@ final class AlarmEngine: ObservableObject {
         }
     }
 
+    /// Pending Fired-Alarm Detector:
+    /// Checks whether any enabled alarm fired within the last 15 minutes (`0 <= elapsed <= 900s`)
+    /// and has NOT yet been dismissed for that firing day. Handles the iOS Guided Access wake-up race
+    /// condition with a single 0.45s re-check when `isGuidedAccessEnabled` briefly reads `false` on wake.
+    func checkForFiredUndismissedAlarm(triggeredByUserInteraction: Bool = false) {
+        guard activeRingingAlarm == nil else { return }
+
+        let now = Date()
+        let alarms = SharedModelContainer.shared.fetchAlarms().filter { $0.isEnabled }
+        guard !alarms.isEmpty else { return }
+
+        var matchedCandidate: (alarm: AlarmItem, fireDate: Date, fireDayKey: String)? = nil
+        for alarm in alarms {
+            guard let fireDate = alarm.mostRecentTriggerDate(at: now) else { continue }
+            let elapsed = now.timeIntervalSince(fireDate)
+            guard elapsed >= 0 && elapsed <= 900 else { continue }
+            let fireDayKey = HabitItem.dateKey(for: fireDate)
+            guard !isAlarmDismissed(alarmID: alarm.id, dayKey: fireDayKey) else { continue }
+            if matchedCandidate == nil || fireDate > matchedCandidate!.fireDate {
+                matchedCandidate = (alarm, fireDate, fireDayKey)
+            }
+        }
+
+        guard let candidate = matchedCandidate else { return }
+
+        isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+        if triggeredByUserInteraction || isGuidedAccessEnabled {
+            guidedAccessRecheckWorkItem?.cancel()
+            guidedAccessRecheckWorkItem = nil
+            triggerAlarm(candidate.alarm, forcePresent: true, fireDayKey: candidate.fireDayKey)
+            return
+        }
+
+        // Guided Access wake-up race guard: iOS can briefly report `false` for ~200-400ms right as the screen wakes.
+        guidedAccessRecheckWorkItem?.cancel()
+        let candidateID = candidate.alarm.id
+        let candidateDayKey = candidate.fireDayKey
+        let recheck = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeRingingAlarm == nil else { return }
+                self.isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+                guard self.isGuidedAccessEnabled else { return }
+                guard !self.isAlarmDismissed(alarmID: candidateID, dayKey: candidateDayKey) else { return }
+                let freshAlarms = SharedModelContainer.shared.fetchAlarms()
+                if let freshAlarm = freshAlarms.first(where: { $0.id == candidateID && $0.isEnabled }) {
+                    self.triggerAlarm(freshAlarm, forcePresent: true, fireDayKey: candidateDayKey)
+                }
+            }
+        }
+        guidedAccessRecheckWorkItem = recheck
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: recheck)
+    }
+
+    /// Invoked directly by iOS 26 AlarmKit's `StartWakeChallengeIntent` when the user taps "Start Challenge".
+    func handleAlarmKitLaunch(alarmIDString: String) {
+        guard activeRingingAlarm == nil else { return }
+        let now = Date()
+        if let uuid = UUID(uuidString: alarmIDString) {
+            let alarms = SharedModelContainer.shared.fetchAlarms()
+            if let matched = alarms.first(where: { $0.id == uuid }) {
+                let fireDate = matched.mostRecentTriggerDate(at: now) ?? now
+                let fireDayKey = HabitItem.dateKey(for: fireDate)
+                guard !isAlarmDismissed(alarmID: matched.id, dayKey: fireDayKey) else {
+                    NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: matched.id)
+                    return
+                }
+                triggerAlarm(matched, forcePresent: true, fireDayKey: fireDayKey)
+                return
+            }
+        }
+        checkForFiredUndismissedAlarm(triggeredByUserInteraction: true)
+    }
+
     private func evaluateAlarmsTick() {
+        // Strictly run foreground clock checks ONLY while app is foreground active
+        guard UIApplication.shared.applicationState == .active || isAlarmRinging else {
+            pauseMonitoringClockForBackground()
+            return
+        }
+
         let alarms = SharedModelContainer.shared.fetchAlarms()
         let enabledAlarms = alarms.filter { $0.isEnabled }
         armedAlarmCount = enabledAlarms.count
@@ -94,16 +254,6 @@ final class AlarmEngine: ObservableObject {
         nextScheduledAlarmDate = enabledAlarms
             .compactMap { $0.nextTriggerDate(after: now) }
             .min()
-
-        if !isAlarmRinging && !audioManager.isFocusWarningActive {
-            if !enabledAlarms.isEmpty {
-                if !audioManager.isSilentKeepAliveRunning {
-                    audioManager.startSilentKeepAliveIfNeeded()
-                }
-            } else if audioManager.isSilentKeepAliveRunning {
-                audioManager.stopSilentKeepAlive(reEnableIdleTimer: true)
-            }
-        }
 
         guard activeRingingAlarm == nil else { return }
 
@@ -129,13 +279,16 @@ final class AlarmEngine: ObservableObject {
                 continue
             }
 
+            let fireDayKey = HabitItem.dateKey(for: now)
+            guard !isAlarmDismissed(alarmID: alarm.id, dayKey: fireDayKey) else { continue }
+
             alarm.lastTriggeredMinuteKey = currentMinuteKey
             SharedModelContainer.shared.save()
 
-            // Guided Access Gate: only auto-lock into full-screen Solar-Orange AlarmRingingView when Guided Access is ON.
+            // Guided Access Gate: auto-lock into full-screen Solar-Orange AlarmRingingView when Guided Access is ON.
             isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
             if isGuidedAccessEnabled {
-                triggerAlarm(alarm, forcePresent: false)
+                triggerAlarm(alarm, forcePresent: false, fireDayKey: fireDayKey)
             }
             break
         }
@@ -143,10 +296,28 @@ final class AlarmEngine: ObservableObject {
 
     // MARK: - Trigger, Stateful Penalty Controls & Completion
 
-    func triggerAlarm(_ alarm: AlarmItem, forcePresent: Bool = false) {
+    func triggerAlarm(_ alarm: AlarmItem, forcePresent: Bool = false, fireDayKey: String? = nil) {
+        guard activeRingingAlarm == nil else { return }
         isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
         guard forcePresent || isGuidedAccessEnabled else { return }
 
+        let resolvedDayKey: String = {
+            if let provided = fireDayKey, !provided.isEmpty { return provided }
+            if let recent = alarm.mostRecentTriggerDate(at: Date()) {
+                return HabitItem.dateKey(for: recent)
+            }
+            return HabitItem.dateKey(for: Date())
+        }()
+
+        // Guard against re-triggering a real alarm that was already completed for today's firing instance
+        if alarm.isEnabled && isAlarmDismissed(alarmID: alarm.id, dayKey: resolvedDayKey) && !forcePresent {
+            return
+        }
+
+        guidedAccessRecheckWorkItem?.cancel()
+        guidedAccessRecheckWorkItem = nil
+
+        activeRingingFireDayKey = alarm.isEnabled ? resolvedDayKey : nil
         activeRingingAlarm = alarm
         isAlarmRinging = true
         AlarmSuppressionState.shared.setMorningWakeActive(true)
@@ -187,14 +358,20 @@ final class AlarmEngine: ObservableObject {
         audioManager.startOrResumeChallengePenaltyRamp()
     }
 
-    /// Permanently stops all alarms & clears today's delivered alerts upon winning Stage-1 + Stage-2
-    /// while preserving repeating daily calendar triggers for tomorrow.
+    /// Permanently stops all alarms, marks today's instance dismissed (so locking/reopening NEVER re-triggers it),
+    /// clears today's delivered alerts while preserving repeating daily calendar triggers for tomorrow.
     func finalizeWakeAudioAndNotifications() {
         HabitMetricsEngine.markWakeCompletedToday()
         if let current = activeRingingAlarm {
+            if current.isEnabled {
+                let dayKey = activeRingingFireDayKey ?? HabitItem.dateKey(for: Date())
+                markAlarmDismissed(alarmID: current.id, dayKey: dayKey)
+            }
             NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: current.id)
+            NotificationScheduler.shared.stopNativeAlarmKitIfActive(for: current.id)
         }
         audioManager.completeWakeMissionAndCelebrate()
+        AlarmSuppressionState.shared.setMorningWakeActive(false)
         Task {
             await NotificationScheduler.shared.rescheduleAll()
         }
@@ -204,11 +381,20 @@ final class AlarmEngine: ObservableObject {
         if audioManager.isWakeSirenActive {
             finalizeWakeAudioAndNotifications()
         } else {
+            if let current = activeRingingAlarm, current.isEnabled {
+                let dayKey = activeRingingFireDayKey ?? HabitItem.dateKey(for: Date())
+                markAlarmDismissed(alarmID: current.id, dayKey: dayKey)
+                NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: current.id)
+                NotificationScheduler.shared.stopNativeAlarmKitIfActive(for: current.id)
+            }
             audioManager.completeWakeMissionAndCelebrate()
         }
         activeRingingAlarm = nil
+        activeRingingFireDayKey = nil
         isAlarmRinging = false
         AlarmSuppressionState.shared.setMorningWakeActive(false)
+        audioManager.setAlarmWakeViewOpen(false)
+        audioManager.setStage3WakeViewOpen(false)
     }
 
     // MARK: - Preview Forwarding

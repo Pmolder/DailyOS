@@ -515,4 +515,36 @@ final class AlarmItem {
         }
         return nil
     }
+
+    /// Computes the most recent scheduled firing Date at or before `referenceDate` (checks today and yesterday)
+    /// so DailyOS can detect a fired, undismissed morning alarm immediately when the screen wakes from sleep.
+    func mostRecentTriggerDate(at referenceDate: Date = Date()) -> Date? {
+        let calendar = ISOWeekCalendar.current
+        let activeDays = repeatDays
+
+        for dayOffset in [0, -1] {
+            guard let candidateDay = calendar.date(byAdding: .day, value: dayOffset, to: referenceDate) else {
+                continue
+            }
+            var components = calendar.dateComponents([.year, .month, .day], from: candidateDay)
+            components.hour = hour
+            components.minute = minute
+            components.second = 0
+
+            guard let candidateDate = calendar.date(from: components),
+                  candidateDate <= referenceDate else {
+                continue
+            }
+
+            if activeDays.isEmpty {
+                return candidateDate
+            }
+
+            let weekday = calendar.component(.weekday, from: candidateDate)
+            if activeDays.contains(weekday) {
+                return candidateDate
+            }
+        }
+        return nil
+    }
 }

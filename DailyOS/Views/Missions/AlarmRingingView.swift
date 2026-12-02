@@ -108,6 +108,7 @@ struct AlarmRingingView: View {
             configureWakeSessionOnAppear()
         }
         .onDisappear {
+            audioManager.setAlarmWakeViewOpen(false)
             restoreScreenBrightnessIfNeeded()
         }
         .onReceive(uiTickTimer) { _ in
@@ -132,7 +133,7 @@ struct AlarmRingingView: View {
             didRestoreBrightness = false
         }
         UIScreen.main.brightness = 1.0
-        UIApplication.shared.isIdleTimerDisabled = true
+        audioManager.setAlarmWakeViewOpen(true)
 
         // Resolve Daily Random rolls once when alarm opens
         resolvedPhysicalMission = alarm.missionType.resolvedForTrigger()
@@ -144,10 +145,10 @@ struct AlarmRingingView: View {
     }
 
     private func restoreScreenBrightnessIfNeeded() {
+        audioManager.setAlarmWakeViewOpen(false)
         guard didCaptureBrightness && !didRestoreBrightness else { return }
         didRestoreBrightness = true
         UIScreen.main.brightness = savedOriginalBrightness
-        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     // MARK: - Stage 0: Full-Screen Solar-Orange Max-Brightness Ringing Gate

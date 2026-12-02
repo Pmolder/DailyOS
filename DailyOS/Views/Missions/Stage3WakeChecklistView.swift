@@ -195,6 +195,7 @@ struct Stage3WakeChecklistView: View {
             }
         }
         .onAppear {
+            AlarmAudioManager.shared.setStage3WakeViewOpen(true)
             if !hasInitializedSession {
                 hasInitializedSession = true
                 remainingSeconds = max(1, timeLimitSeconds)
@@ -203,6 +204,7 @@ struct Stage3WakeChecklistView: View {
             startMainCountdownTimer()
         }
         .onDisappear {
+            AlarmAudioManager.shared.setStage3WakeViewOpen(false)
             stopAllTimers()
         }
     }

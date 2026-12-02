@@ -130,10 +130,13 @@ struct ContentView: View {
             FocusActiveTimerSheet()
         }
         .task {
+            UIApplication.shared.isIdleTimerDisabled = false
+            AlarmAudioManager.shared.setAppForegroundActive(true)
             _ = await notificationScheduler.requestAuthorizationIfNeeded()
             handleMidnightRolloverIfNeeded()
             WidgetSyncCoordinator.consumePendingDeltasAndSync()
             alarmEngine.syncWithAlarms()
+            alarmEngine.checkForFiredUndismissedAlarm(triggeredByUserInteraction: false)
             focusManager.handleAppReopenCheck()
             await focusManager.syncAllSources()
             FocusNudgeScheduler.shared.rescheduleFromStore()
@@ -143,6 +146,8 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             handleMidnightRolloverIfNeeded()
+            alarmEngine.syncWithAlarms()
+            alarmEngine.checkForFiredUndismissedAlarm(triggeredByUserInteraction: false)
         }
         .onChange(of: photoProofScheduler.activeCaptureRequest) { oldReq, newReq in
             // Seamless return from PhotoProofCaptureSheet straight back into active timer sheet
@@ -152,6 +157,10 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
+                AlarmAudioManager.shared.setAppForegroundActive(true)
+                alarmEngine.startMonitoringClock()
+                focusManager.resumeForegroundTimer()
+                photoProofScheduler.resumeForegroundTimer()
                 FocusPiPManager.shared.handleAppBecameActive()
                 DispatchQueue.main.async {
                     SystemVolumeController.shared.ensureMountedInKeyWindow()
@@ -160,6 +169,7 @@ struct ContentView: View {
                 WidgetSyncCoordinator.consumePendingDeltasAndSync()
                 alarmEngine.refreshGuidedAccessStatus()
                 alarmEngine.syncWithAlarms()
+                alarmEngine.checkForFiredUndismissedAlarm(triggeredByUserInteraction: false)
                 focusManager.handleAppReopenCheck()
                 sessionEngine.handleAppBecameActive()
                 Task {
@@ -170,6 +180,13 @@ struct ContentView: View {
                     await DailyNotificationManager.shared.refreshScheduledNotifications()
                 }
             } else if newPhase == .background || newPhase == .inactive {
+                // Zero overnight screen/audio/CPU drain: immediately re-enable display auto-lock and pause idle timers
+                AlarmAudioManager.shared.setAppForegroundActive(false)
+                alarmEngine.pauseMonitoringClockForBackground()
+                sessionEngine.pauseBackgroundTimerIfIdle()
+                focusManager.pauseBackgroundTimerIfIdle()
+                photoProofScheduler.pauseBackgroundTimerIfIdle()
+                AlarmAudioManager.shared.deactivateAudioSessionIfIdle()
                 WidgetSyncCoordinator.syncSnapshotFromStore()
                 Task {
                     await DailyNotificationManager.shared.refreshScheduledNotifications()

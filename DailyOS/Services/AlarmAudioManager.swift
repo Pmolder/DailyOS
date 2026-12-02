@@ -78,15 +78,89 @@ final class AlarmAudioManager: ObservableObject {
 
     private var previewStopWorkItem: DispatchWorkItem?
 
+    // Strict screen-awake ownership flags (idle timer is ONLY disabled while an active wake alarm
+    // screen or a live Work FocusActiveTimerSheet is visibly open in foreground active state).
+    private var isAlarmWakeViewOpen: Bool = false
+    private var isStage3WakeViewOpen: Bool = false
+    private var isFocusTimerSheetOpen: Bool = false
+    private var isAppForegroundActive: Bool = true
+
     private init() {
         WavFileSynthesizer.ensureCustomSoundsInstalled()
+        UIApplication.shared.isIdleTimerDisabled = false
         setupAudioSessionObservers()
+        setupAppLifecycleObservers()
     }
 
-    // MARK: - Idle Timer Control
+    // MARK: - Strict Idle Timer Control (Zero Overnight Screen Drain)
 
+    func setAlarmWakeViewOpen(_ isOpen: Bool) {
+        isAlarmWakeViewOpen = isOpen
+        recomputeIdleTimer()
+    }
+
+    func setStage3WakeViewOpen(_ isOpen: Bool) {
+        isStage3WakeViewOpen = isOpen
+        recomputeIdleTimer()
+    }
+
+    func setFocusTimerSheetOpen(_ isOpen: Bool) {
+        isFocusTimerSheetOpen = isOpen
+        recomputeIdleTimer()
+    }
+
+    func setAppForegroundActive(_ isActive: Bool) {
+        isAppForegroundActive = isActive
+        recomputeIdleTimer()
+    }
+
+    func recomputeIdleTimer() {
+        let hasLiveWorkFocus = isFocusTimerSheetOpen && FocusAutoSessionEngine.shared.hasLiveSession
+        let shouldKeepScreenAwake = isAppForegroundActive
+            && (isAlarmWakeViewOpen || isStage3WakeViewOpen || hasLiveWorkFocus)
+        UIApplication.shared.isIdleTimerDisabled = shouldKeepScreenAwake
+    }
+
+    /// Legacy compatibility shim: forces idle timer off when `false`, and delegates to strict screen checks when `true`.
     func setIdleTimerDisabled(_ disabled: Bool) {
-        UIApplication.shared.isIdleTimerDisabled = disabled
+        if disabled {
+            recomputeIdleTimer()
+        } else {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+    }
+
+    private func setupAppLifecycleObservers() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAppForegroundActive = false
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAppForegroundActive = false
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAppForegroundActive = true
+                self?.recomputeIdleTimer()
+            }
+        }
     }
 
     // MARK: - CoreHaptics (Strictly Lazy)
@@ -140,46 +214,36 @@ final class AlarmAudioManager: ObservableObject {
         }
     }
 
-    // MARK: - Overnight Silent Keep-Alive Loop
+    // MARK: - Zero Overnight Idle Audio Policy
 
+    /// Intentionally does NOT start an overnight silent audio loop or disable the screen idle timer.
+    /// Overnight wake reliability uses native AlarmKit (iOS 26+) + repeating UNCalendarNotificationTrigger bursts
+    /// + AlarmEngine's fired-alarm wake detector so screen/audio battery drain is 0% overnight.
     func startSilentKeepAliveIfNeeded() {
-        guard !isWakeSirenActive && !isFocusWarningActive else { return }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
-
-            if silentPlayer == nil {
-                let silentWav = WavFileSynthesizer.makeSilentWavData(durationSeconds: 2.0)
-                let player = try AVAudioPlayer(data: silentWav)
-                player.numberOfLoops = -1
-                player.volume = 0.01
-                player.prepareToPlay()
-                silentPlayer = player
-            }
-            if !(silentPlayer?.isPlaying ?? false) {
-                silentPlayer?.play()
-            }
-            isSilentKeepAliveRunning = true
-            setIdleTimerDisabled(true)
-        } catch {
-            print("[AlarmAudioManager] Silent keep-alive error: \(error.localizedDescription)")
-            isSilentKeepAliveRunning = false
-        }
+        stopSilentKeepAlive(reEnableIdleTimer: true)
     }
 
     func stopSilentKeepAlive(reEnableIdleTimer: Bool = true) {
         silentPlayer?.stop()
+        silentPlayer = nil
         isSilentKeepAliveRunning = false
-        if reEnableIdleTimer && !isWakeSirenActive && !isFocusWarningActive {
-            setIdleTimerDisabled(false)
+        if reEnableIdleTimer {
+            recomputeIdleTimer()
         }
-        if !isWakeSirenActive && !isFocusWarningActive && previewPlayer == nil {
-            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
-        }
+        deactivateAudioSessionIfIdle()
     }
 
-    // MARK: - PROFILE 1: Wake Alarm (0-30s Vibration Only -> 30-60s 1%-15% -> 60-90s 15%-50%)
+    func deactivateAudioSessionIfIdle() {
+        guard !isWakeSirenActive,
+              !isFocusWarningActive,
+              previewPlayer == nil,
+              !FocusPiPManager.shared.isPiPArmed else {
+            return
+        }
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
+    // MARK: - PROFILE 1: Wake Alarm (Immediate Rising Ramp 0% -> 100% Overriding Silent Switch)
 
     func startWakeEscalation(tone: AlarmTone) {
         startWakeEscalation(soundscape: AlarmSoundscape.resolve(legacyOrID: tone.rawValue))
@@ -200,15 +264,23 @@ final class AlarmAudioManager: ObservableObject {
         penaltyBaseProgress = 0.0
         penaltyResumeDate = nil
         currentTargetVolumeFraction = 0.0
-        escalationPhaseLabel = "PHASE 1 • VIBRATION ONLY (0:00–0:30)"
+        escalationPhaseLabel = "PHASE 1 • RISING RAMP 0% → 30%"
         wakeStartDate = Date()
 
-        setIdleTimerDisabled(true)
         volumeController.ensureMountedInKeyWindow()
         volumeController.stopVolumeControl()
         stopWakeAudioOnly()
+        silentPlayer?.stop()
+        silentPlayer = nil
+        isSilentKeepAliveRunning = false
 
-        startSilentKeepAliveForVibrationPhase()
+        // Immediately override Silent switch (.playback) and begin rising ramp 0% -> 100% + haptics
+        activateOverridePlaybackSession()
+        startWakeAudioSource(
+            tone: activeWakeTone,
+            initialGain: SystemVolumeController.logarithmicPlayerGain(normalizedProgress: 0.04, maxGain: 1.0)
+        )
+        volumeController.startRamp(from: 0.02, to: 0.30, duration: 20.0)
         startWakeHapticLoop()
 
         wakeScheduleTimer?.invalidate()
@@ -219,25 +291,6 @@ final class AlarmAudioManager: ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         wakeScheduleTimer = timer
-    }
-
-    private func startSilentKeepAliveForVibrationPhase() {
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.duckOthers])
-            try session.setActive(true)
-            if silentPlayer == nil {
-                let silentWav = WavFileSynthesizer.makeSilentWavData(durationSeconds: 2.0)
-                let player = try AVAudioPlayer(data: silentWav)
-                player.numberOfLoops = -1
-                player.volume = 0.01
-                player.prepareToPlay()
-                silentPlayer = player
-            }
-            silentPlayer?.play()
-        } catch {
-            print("[AlarmAudioManager] Vibration phase audio session error: \(error.localizedDescription)")
-        }
     }
 
     private func tickWakeEscalation() {
@@ -266,49 +319,51 @@ final class AlarmAudioManager: ObservableObject {
         let elapsed = Date().timeIntervalSince(startDate)
         wakeElapsedSeconds = elapsed
 
-        if elapsed < 30.0 {
-            currentTargetVolumeFraction = 0.0
-            escalationPhaseLabel = "PHASE 1 • VIBRATION ONLY (0:00–0:30)"
-        } else if elapsed < 60.0 {
+        if elapsed < 20.0 {
+            currentTargetVolumeFraction = volumeController.targetHardwareVolume
+            let progress = min(1.0, max(0.04, currentTargetVolumeFraction))
+            applyWakePlayerGain(SystemVolumeController.logarithmicPlayerGain(normalizedProgress: progress, maxGain: 1.0))
+            escalationPhaseLabel = "PHASE 1 • RISING RAMP 0% → 30%"
+        } else if elapsed < 50.0 {
             if wakePhaseIndex < 1 {
                 wakePhaseIndex = 1
-                silentPlayer?.stop()
-                activateOverridePlaybackSession()
-                startWakeAudioSource(
-                    tone: activeWakeTone,
-                    initialGain: SystemVolumeController.logarithmicPlayerGain(normalizedProgress: 0.02, maxGain: 1.0)
-                )
-                volumeController.startRamp(from: 0.01, to: 0.15, duration: 30.0)
-            }
-            currentTargetVolumeFraction = volumeController.targetHardwareVolume
-            let progress = min(1.0, max(0.0, currentTargetVolumeFraction / 0.50))
-            applyWakePlayerGain(SystemVolumeController.logarithmicPlayerGain(normalizedProgress: progress, maxGain: 1.0))
-            escalationPhaseLabel = "PHASE 2 • HARDWARE RAMP 1% → 15%"
-        } else if elapsed < 90.0 {
-            if wakePhaseIndex < 2 {
-                wakePhaseIndex = 2
                 if wakeFilePlayer == nil && synthAudioEngine == nil {
-                    silentPlayer?.stop()
                     activateOverridePlaybackSession()
                     startWakeAudioSource(
                         tone: activeWakeTone,
                         initialGain: SystemVolumeController.logarithmicPlayerGain(normalizedProgress: 0.30, maxGain: 1.0)
                     )
                 }
-                volumeController.startRamp(from: 0.15, to: 0.50, duration: 30.0)
+                volumeController.startRamp(from: 0.30, to: 0.70, duration: 30.0)
             }
             currentTargetVolumeFraction = volumeController.targetHardwareVolume
-            let progress = min(1.0, max(0.0, currentTargetVolumeFraction / 0.50))
+            let progress = min(1.0, max(0.30, currentTargetVolumeFraction))
             applyWakePlayerGain(SystemVolumeController.logarithmicPlayerGain(normalizedProgress: progress, maxGain: 1.0))
-            escalationPhaseLabel = "PHASE 3 • HARDWARE RAMP 15% → 50%"
+            escalationPhaseLabel = "PHASE 2 • RISING RAMP 30% → 70%"
+        } else if elapsed < 80.0 {
+            if wakePhaseIndex < 2 {
+                wakePhaseIndex = 2
+                if wakeFilePlayer == nil && synthAudioEngine == nil {
+                    activateOverridePlaybackSession()
+                    startWakeAudioSource(
+                        tone: activeWakeTone,
+                        initialGain: SystemVolumeController.logarithmicPlayerGain(normalizedProgress: 0.70, maxGain: 1.0)
+                    )
+                }
+                volumeController.startRamp(from: 0.70, to: 1.00, duration: 30.0)
+            }
+            currentTargetVolumeFraction = volumeController.targetHardwareVolume
+            let progress = min(1.0, max(0.70, currentTargetVolumeFraction))
+            applyWakePlayerGain(SystemVolumeController.logarithmicPlayerGain(normalizedProgress: progress, maxGain: 1.0))
+            escalationPhaseLabel = "PHASE 3 • RISING RAMP 70% → 100%"
         } else {
             if wakePhaseIndex < 3 {
                 wakePhaseIndex = 3
-                volumeController.setLockedTargetVolume(0.50)
+                volumeController.setLockedTargetVolume(1.00)
             }
-            currentTargetVolumeFraction = 0.50
+            currentTargetVolumeFraction = 1.00
             applyWakePlayerGain(1.0)
-            escalationPhaseLabel = "HOLDING HARDWARE VOLUME AT 50%"
+            escalationPhaseLabel = "HOLDING HARDWARE VOLUME AT 100%"
         }
     }
 
@@ -413,14 +468,12 @@ final class AlarmAudioManager: ObservableObject {
         resetSavedRampProgress()
         escalationPhaseLabel = "Good morning"
 
-        setIdleTimerDisabled(false)
+        isAlarmWakeViewOpen = false
+        isStage3WakeViewOpen = false
+        recomputeIdleTimer()
 
         // Complete silence when the wake alarm finishes — deactivate audio session cleanly.
-        do {
-            try AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
-        } catch {
-            // Ignore deactivation errors if another app holds audio.
-        }
+        deactivateAudioSessionIfIdle()
     }
 
     private func startWakeHapticLoop() {
@@ -503,7 +556,6 @@ final class AlarmAudioManager: ObservableObject {
         focusWarningMaxVolume = 0.22
         focusWarningVolumeFraction = startVol
 
-        setIdleTimerDisabled(true)
         activateOverridePlaybackSession()
         let initialProgress = startVol / 0.22
         startFocusAudioPlayer(
@@ -527,7 +579,6 @@ final class AlarmAudioManager: ObservableObject {
         focusWarningMaxVolume = 0.50
         focusWarningVolumeFraction = 0.00
 
-        setIdleTimerDisabled(true)
         activateOverridePlaybackSession()
         startFocusAudioPlayer(
             initialGain: SystemVolumeController.logarithmicPlayerGain(normalizedProgress: 0.01, maxGain: 0.85)
@@ -575,6 +626,8 @@ final class AlarmAudioManager: ObservableObject {
         focusWarningVolumeFraction = 0.0
 
         if !isWakeSirenActive {
+            deactivateAudioSessionIfIdle()
+            recomputeIdleTimer()
             AlarmEngine.shared.syncWithAlarms()
         }
     }
@@ -769,6 +822,7 @@ final class AlarmAudioManager: ObservableObject {
         previewPlayer?.stop()
         previewPlayer = nil
         previewingSoundID = nil
+        deactivateAudioSessionIfIdle()
     }
 
     // MARK: - Session Activation & Interruption Recovery
@@ -802,8 +856,6 @@ final class AlarmAudioManager: ObservableObject {
                     } else if self.isFocusWarningActive && !self.isFocusWarningPaused {
                         self.activateOverridePlaybackSession()
                         self.focusWarningPlayer?.play()
-                    } else if self.isSilentKeepAliveRunning {
-                        self.startSilentKeepAliveIfNeeded()
                     }
                 }
             }
