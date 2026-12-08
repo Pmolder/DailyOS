@@ -858,6 +858,8 @@ struct AlarmEditorView: View {
             alarm.lastTriggeredMinuteKey = ""
             alarm.isEnabled = true
             AlarmEngine.shared.clearAlarmDismissedForToday(alarmID: alarm.id)
+            // Immediately cancel prior AlarmKit + UNUserNotificationCenter entries before re-syncing edited schedule
+            NotificationScheduler.shared.cancelAlarmBurstNotifications(for: alarm.id)
         } else {
             let newAlarm = AlarmItem(
                 label: cleanLabel,

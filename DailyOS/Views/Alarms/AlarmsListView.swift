@@ -81,6 +81,9 @@ struct AlarmsListView: View {
                                             if isOn {
                                                 alarm.lastTriggeredMinuteKey = ""
                                                 alarmEngine.clearAlarmDismissedForToday(alarmID: alarm.id)
+                                            } else {
+                                                // Immediately cancel AlarmKit + UNUserNotificationCenter IDs on toggle OFF
+                                                NotificationScheduler.shared.cancelAlarmBurstNotifications(for: alarm.id)
                                             }
                                             SharedModelContainer.shared.save()
                                             alarmEngine.syncWithAlarms()

@@ -38,9 +38,19 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         if let alarmIDString = userInfo["alarmID"] as? String,
            let alarmUUID = UUID(uuidString: alarmIDString) {
             Task { @MainActor in
+                let now = Date()
                 let alarms = SharedModelContainer.shared.fetchAlarms()
                 if let alarm = alarms.first(where: { $0.id == alarmUUID }) {
-                    let fireDate = alarm.mostRecentTriggerDate(at: Date()) ?? Date()
+                    guard alarm.isEnabled,
+                          let fireDate = AlarmWeekdayMapper.mostRecentValidTriggerDate(for: alarm, at: now),
+                          now.timeIntervalSince(fireDate) <= 900 else {
+                        NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: alarm.id)
+                        if !alarm.isEnabled {
+                            NotificationScheduler.shared.cancelAlarmBurstNotifications(for: alarm.id)
+                        }
+                        completionHandler([])
+                        return
+                    }
                     let fireDayKey = HabitItem.dateKey(for: fireDate)
                     if AlarmEngine.shared.isAlarmDismissed(alarmID: alarm.id, dayKey: fireDayKey) {
                         NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: alarm.id)
@@ -50,6 +60,10 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
                     if AlarmEngine.shared.activeRingingAlarm == nil {
                         AlarmEngine.shared.checkForFiredUndismissedAlarm(triggeredByUserInteraction: false)
                     }
+                } else {
+                    NotificationScheduler.shared.cancelAlarmBurstNotifications(for: alarmUUID)
+                    completionHandler([])
+                    return
                 }
                 if AlarmSuppressionState.shared.isAnyAlarmScreenActive {
                     completionHandler([])

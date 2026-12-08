@@ -1,9 +1,5 @@
 import Foundation
 import UserNotifications
-#if canImport(AlarmKit)
-import AlarmKit
-import SwiftUI
-#endif
 
 /// Scheduled Task Notification & Work-Mode 15-Second Escalation Scheduler (v4.6.2):
 /// - Strict 58-slot app-wide pending notification budget:
@@ -13,6 +9,7 @@ import SwiftUI
 ///   3. Regular Tasks (`isWorkSession == false`): STRICTLY ONLY `T - 5 min`. ZERO `-1m`, `+0m`, `+1m`, `+2m`, or `15s` alerts!
 ///   4. Pass 2: Schedules `-1m`, `+0m`, `+1m`, `+2m`, and dynamically capped `15s` escalation bursts (`T+3:00`, `T+3:15`, ...)
 ///      STRICTLY ONLY for the soonest upcoming Work session (`isWorkSession == true`), staying `<= 58` app-wide.
+///   5. All Work `AlarmKit` escalations route exclusively through `AlarmKitBridge.shared`.
 @MainActor
 final class FocusNudgeScheduler {
     static let shared = FocusNudgeScheduler()
@@ -28,7 +25,6 @@ final class FocusNudgeScheduler {
     private static let maxImminentEscalationSlots = 16
     private let center = UNUserNotificationCenter.current()
     private var acknowledgedTaskIDsByDay: [String: Set<String>] = [:]
-    private var scheduledAlarmKitIDs: [String: UUID] = [:]
     private var rescheduleGeneration: Int = 0
 
     private init() {}
@@ -216,10 +212,35 @@ final class FocusNudgeScheduler {
                     let used = self.scheduleWorkFollowUpAndEscalations(
                         for: imminentWork,
                         maxEscalationSlots: Self.maxImminentEscalationSlots,
-                        includeAlarmKit: true,
                         slotBudget: budgetRemaining
                     )
                     budgetRemaining -= used
+                }
+
+                // Reconcile daytime Work AlarmKit escalation through AlarmKitBridge (cancels all stale Work UUIDs first;
+                // only schedules ONE fixed Work AlarmKit alert if strictly today, Work, unstarted, uncompleted, >10s away, <endDate).
+                let enabledMorningIDs = Set(
+                    SharedModelContainer.shared.fetchAlarms()
+                        .filter { $0.isEnabled }
+                        .map(\.id)
+                )
+                let workSpec: AlarmKitBridge.WorkAlarmSpec? = soonestWorkEntry.map { work in
+                    AlarmKitBridge.WorkAlarmSpec(
+                        taskID: work.taskID,
+                        title: work.title,
+                        startDate: work.startDate,
+                        fireDate: work.startDate.addingTimeInterval(180),
+                        endDate: work.endDate,
+                        isWorkSession: work.isWorkSession,
+                        isCompleted: false,
+                        wasStarted: work.wasStarted
+                    )
+                }
+                Task { @MainActor in
+                    await AlarmKitBridge.shared.reconcileWorkEscalation(
+                        soonestTask: workSpec,
+                        enabledMorningAlarmIDs: enabledMorningIDs
+                    )
                 }
             }
         }
@@ -268,7 +289,6 @@ final class FocusNudgeScheduler {
     private func scheduleWorkFollowUpAndEscalations(
         for entry: TimedFocusEntry,
         maxEscalationSlots: Int,
-        includeAlarmKit: Bool,
         slotBudget: Int
     ) -> Int {
         guard entry.isWorkSession, slotBudget > 0 else { return 0 }
@@ -378,13 +398,6 @@ final class FocusNudgeScheduler {
             }
         }
 
-        if includeAlarmKit {
-            let escDate = entry.startDate.addingTimeInterval(180)
-            if escDate > now.addingTimeInterval(5.0) && escDate < entry.endDate {
-                scheduleOptionalAlarmKitEscalation(taskID: entry.taskID, title: entry.title, fireDate: escDate)
-            }
-        }
-
         return scheduledCount
     }
 
@@ -465,43 +478,10 @@ final class FocusNudgeScheduler {
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
 
-    // MARK: - Optional iOS 26 AlarmKit Work Task Escalation Helper
-
-    private func scheduleOptionalAlarmKitEscalation(taskID: String, title: String, fireDate: Date) {
-        #if canImport(AlarmKit)
-        if #available(iOS 26.0, *) {
-            Task { @MainActor in
-                let manager = AlarmManager.shared
-                guard manager.authorizationState == .authorized else { return }
-                let alarmID = scheduledAlarmKitIDs[taskID] ?? UUID()
-                scheduledAlarmKitIDs[taskID] = alarmID
-                let alert = AlarmPresentation.Alert(
-                    title: LocalizedStringResource(stringLiteral: title),
-                    stopButton: AlarmButton(text: "Start", textColor: .white, systemImageName: "play.fill")
-                )
-                let attributes = AlarmAttributes(
-                    presentation: AlarmPresentation(alert: alert),
-                    metadata: DailyOSAlarmMetadata(),
-                    tintColor: .indigo
-                )
-                let config = AlarmManager.AlarmConfiguration(
-                    countdownDuration: nil,
-                    schedule: .fixed(fireDate),
-                    attributes: attributes,
-                    sound: .default
-                )
-                _ = try? await manager.schedule(id: alarmID, configuration: config)
-            }
-        }
-        #endif
-    }
+    // MARK: - Centralized AlarmKit Work Cancellation Helpers
 
     private func cancelOptionalAlarmKitEscalation(taskID: String) {
-        #if canImport(AlarmKit)
-        if #available(iOS 26.0, *), let alarmID = scheduledAlarmKitIDs.removeValue(forKey: taskID) {
-            try? AlarmManager.shared.stop(id: alarmID)
-        }
-        #endif
+        AlarmKitBridge.shared.cancelWorkAlarm(taskID: taskID)
     }
 
     // MARK: - Self-Replacing Delivery & Tap Deep-Link Handler
@@ -657,9 +637,7 @@ final class FocusNudgeScheduler {
 
     func cancelAllNudges() {
         acknowledgedTaskIDsByDay.removeAll()
-        for taskID in Array(scheduledAlarmKitIDs.keys) {
-            cancelOptionalAlarmKitEscalation(taskID: taskID)
-        }
+        AlarmKitBridge.shared.cancelAllWorkAlarms()
         center.getPendingNotificationRequests { [weak self] requests in
             let ids = requests.map(\.identifier).filter { $0.hasPrefix(Self.idPrefix) }
             if !ids.isEmpty {

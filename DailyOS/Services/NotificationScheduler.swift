@@ -28,7 +28,12 @@ struct StartWakeChallengeIntent: LiveActivityIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        let targetID = alarmID
+        let targetID = alarmID.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Persist timestamped handoff trigger immediately so cold-launch / wake scene activation ALWAYS catches it
+        if !targetID.isEmpty {
+            UserDefaults.standard.set(targetID, forKey: AlarmEngine.pendingAlarmKitTriggerIDKey)
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: AlarmEngine.pendingAlarmKitTriggerDateKey)
+        }
         await MainActor.run {
             AlarmEngine.shared.handleAlarmKitLaunch(alarmIDString: targetID)
         }
@@ -36,6 +41,387 @@ struct StartWakeChallengeIntent: LiveActivityIntent {
     }
 }
 #endif
+
+// MARK: - Single Shared Weekday Conversion Helper (AlarmKit + UNCalendarNotificationTrigger + AlarmEngine)
+
+/// Canonical weekday mapping used identically across AlarmKit (`Locale.Weekday`),
+/// `UNCalendarNotificationTrigger` (`DateComponents.weekday`), and `AlarmEngine` firing checks.
+/// `AlarmItem.repeatDays` stores Apple calendar weekday integers: `1 = Sunday, 2 = Monday, ..., 7 = Saturday`.
+enum AlarmWeekdayMapper {
+    static let validWeekdayRange = 1...7
+
+    /// Returns validated, sorted Apple Calendar weekday integers (`1 = Sun ... 7 = Sat`).
+    static func calendarWeekdays(from repeatDays: Set<Int>) -> [Int] {
+        repeatDays.filter { validWeekdayRange.contains($0) }.sorted()
+    }
+
+    /// True if `alarm` is enabled and scheduled to fire on `date`'s weekday (or is a one-shot with empty `repeatDays`).
+    static func isAlarmScheduled(_ alarm: AlarmItem, on date: Date) -> Bool {
+        guard alarm.isEnabled else { return false }
+        let days = calendarWeekdays(from: alarm.repeatDays)
+        if days.isEmpty {
+            return true // One-shot alarm (auto-disabled after firing/dismissal)
+        }
+        let weekday = Calendar.current.component(.weekday, from: date) // 1 = Sun ... 7 = Sat
+        return days.contains(weekday)
+    }
+
+    /// Computes the exact next future `Date` (`> referenceDate + 5s`) for a one-shot alarm (`repeatDays.isEmpty`).
+    static func nextFutureOneShotDate(hour: Int, minute: Int, after referenceDate: Date = Date()) -> Date? {
+        let cal = Calendar.current
+        let minFire = referenceDate.addingTimeInterval(5.0)
+        for dayOffset in 0...1 {
+            guard let candidateDay = cal.date(byAdding: .day, value: dayOffset, to: referenceDate) else { continue }
+            var comps = cal.dateComponents([.year, .month, .day], from: candidateDay)
+            comps.hour = hour
+            comps.minute = minute
+            comps.second = 0
+            if let candidate = cal.date(from: comps), candidate > minFire {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Computes the most recent valid firing `Date` at or before `referenceDate` using the canonical weekday mapping.
+    /// Returns `nil` immediately if `alarm.isEnabled == false` or if the day is not in `alarm.repeatDays`.
+    static func mostRecentValidTriggerDate(for alarm: AlarmItem, at referenceDate: Date = Date()) -> Date? {
+        guard alarm.isEnabled else { return nil }
+        let cal = Calendar.current
+        let days = calendarWeekdays(from: alarm.repeatDays)
+
+        for dayOffset in [0, -1] {
+            guard let candidateDay = cal.date(byAdding: .day, value: dayOffset, to: referenceDate) else { continue }
+            var comps = cal.dateComponents([.year, .month, .day], from: candidateDay)
+            comps.hour = alarm.hour
+            comps.minute = alarm.minute
+            comps.second = 0
+
+            guard let candidateDate = cal.date(from: comps), candidateDate <= referenceDate else { continue }
+
+            if days.isEmpty {
+                return candidateDate
+            }
+            let weekday = cal.component(.weekday, from: candidateDate) // 1 = Sun ... 7 = Sat
+            if days.contains(weekday) {
+                return candidateDate
+            }
+        }
+        return nil
+    }
+
+    #if canImport(AlarmKit)
+    @available(iOS 26.0, *)
+    static func localeWeekdays(from repeatDays: Set<Int>) -> [Locale.Weekday] {
+        calendarWeekdays(from: repeatDays).compactMap { raw in
+            switch raw {
+            case 1: return .sunday
+            case 2: return .monday
+            case 3: return .tuesday
+            case 4: return .wednesday
+            case 5: return .thursday
+            case 6: return .friday
+            case 7: return .saturday
+            default: return nil
+            }
+        }
+    }
+    #endif
+}
+
+// MARK: - Centralized AlarmKit Bridge (Single Owner of ALL AlarmManager.shared Operations)
+
+/// Routes 100% of iOS 26+ `AlarmManager.shared` scheduling, reconciliation, and cancellation through one place
+/// so orphaned/ghost daemon alarms can NEVER survive toggles, edits, deletes, or app restarts.
+@MainActor
+final class AlarmKitBridge {
+    static let shared = AlarmKitBridge()
+
+    struct WorkAlarmSpec {
+        let taskID: String
+        let title: String
+        let startDate: Date
+        let fireDate: Date
+        let endDate: Date
+        let isWorkSession: Bool
+        let isCompleted: Bool
+        let wasStarted: Bool
+    }
+
+    private static let morningIDsKey = "com.patrik.dailyos.alarmkit.morningIDs"
+    private static let workIDMapKey = "com.patrik.dailyos.alarmkit.workIDMap"
+
+    private init() {}
+
+    // MARK: - Persisted UUID Registries
+
+    private var storedMorningIDs: Set<UUID> {
+        get {
+            let raw = UserDefaults.standard.stringArray(forKey: Self.morningIDsKey) ?? []
+            return Set(raw.compactMap(UUID.init(uuidString:)))
+        }
+        set {
+            UserDefaults.standard.set(newValue.map(\.uuidString).sorted(), forKey: Self.morningIDsKey)
+        }
+    }
+
+    private var storedWorkIDMap: [String: UUID] {
+        get {
+            let raw = UserDefaults.standard.dictionary(forKey: Self.workIDMapKey) as? [String: String] ?? [:]
+            var result: [String: UUID] = [:]
+            for (k, v) in raw {
+                if let uuid = UUID(uuidString: v) {
+                    result[k] = uuid
+                }
+            }
+            return result
+        }
+        set {
+            let encoded = newValue.mapValues(\.uuidString)
+            UserDefaults.standard.set(encoded, forKey: Self.workIDMapKey)
+        }
+    }
+
+    // MARK: - Morning Alarm Reconciliation (Purge Stale Daemon Alarms First)
+
+    func reconcileMorningAlarms(enabledAlarms: [AlarmItem]) async {
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            let manager = AlarmManager.shared
+            if manager.authorizationState == .notDetermined && !enabledAlarms.isEmpty {
+                _ = try? await manager.requestAuthorization()
+            }
+
+            let validEnabledAlarms = enabledAlarms.filter { $0.isEnabled }
+            let validMorningIDs = Set(validEnabledAlarms.map(\.id))
+            let validWorkIDs = Set(storedWorkIDMap.values)
+
+            // 1. Query real iOS daemon alarms + persisted morning registry and cancel EVERY stale/disabled/orphaned ID
+            let daemonAlarms = (try? manager.alarms) ?? []
+            var idsToCancel = Set<UUID>()
+            for sysAlarm in daemonAlarms {
+                if !validMorningIDs.contains(sysAlarm.id) && !validWorkIDs.contains(sysAlarm.id) {
+                    idsToCancel.insert(sysAlarm.id)
+                }
+            }
+            for oldID in storedMorningIDs where !validMorningIDs.contains(oldID) {
+                idsToCancel.insert(oldID)
+            }
+            for staleID in idsToCancel {
+                try? manager.cancel(id: staleID)
+            }
+
+            guard manager.authorizationState == .authorized else {
+                storedMorningIDs = []
+                return
+            }
+
+            // 2. Schedule ONLY valid enabled morning alarms (cancel existing ID first so edits cleanly replace daemon schedule)
+            var scheduledMorningIDs = Set<UUID>()
+            let now = Date()
+
+            for alarm in validEnabledAlarms {
+                guard alarm.isEnabled else {
+                    try? manager.cancel(id: alarm.id)
+                    continue
+                }
+
+                // Always cancel prior daemon entry for this alarm ID before re-scheduling (guarantees edits take effect)
+                try? manager.cancel(id: alarm.id)
+
+                let weekdays = AlarmWeekdayMapper.localeWeekdays(from: alarm.repeatDays)
+                let schedule: Alarm.Schedule
+                if !weekdays.isEmpty {
+                    // Repeating alarm: STRICTLY only the exact selected weekdays — NEVER fall back to daily!
+                    let time = Alarm.Schedule.Relative.Time(hour: alarm.hour, minute: alarm.minute)
+                    schedule = .relative(.init(time: time, repeats: .weekly(weekdays)))
+                } else {
+                    // One-shot alarm: exact next future Date (> now + 5s) using .fixed(date)
+                    guard let nextFireDate = AlarmWeekdayMapper.nextFutureOneShotDate(
+                        hour: alarm.hour,
+                        minute: alarm.minute,
+                        after: now
+                    ) else {
+                        continue
+                    }
+                    schedule = .fixed(nextFireDate)
+                }
+
+                let alert = AlarmPresentation.Alert(
+                    title: LocalizedStringResource(stringLiteral: alarm.displayLabel),
+                    stopButton: AlarmButton(text: "Start Challenge", textColor: .white, systemImageName: "sun.max.fill")
+                )
+                let attributes = AlarmAttributes(
+                    presentation: AlarmPresentation(alert: alert),
+                    metadata: DailyOSAlarmMetadata(),
+                    tintColor: .orange
+                )
+                let config = AlarmManager.AlarmConfiguration(
+                    countdownDuration: nil,
+                    schedule: schedule,
+                    attributes: attributes,
+                    stopIntent: StartWakeChallengeIntent(alarmID: alarm.id.uuidString),
+                    secondaryIntent: nil,
+                    sound: .default
+                )
+                do {
+                    _ = try await manager.schedule(id: alarm.id, configuration: config)
+                    scheduledMorningIDs.insert(alarm.id)
+                } catch {
+                    print("[AlarmKitBridge] Morning alarm schedule notice: \(error.localizedDescription)")
+                }
+            }
+
+            storedMorningIDs = scheduledMorningIDs
+        }
+        #endif
+    }
+
+    /// Completely removes a morning alarm from iOS's AlarmKit daemon (used on toggle OFF, delete, edit, or one-shot completion).
+    func cancelMorningAlarm(id: UUID) {
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            try? AlarmManager.shared.cancel(id: id)
+            try? AlarmManager.shared.stop(id: id)
+        }
+        #endif
+        var current = storedMorningIDs
+        current.remove(id)
+        storedMorningIDs = current
+    }
+
+    /// Stops an actively alerting repeating morning alarm without deleting tomorrow's repeat.
+    func stopMorningAlarmIfAlerting(id: UUID) {
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            try? AlarmManager.shared.stop(id: id)
+        }
+        #endif
+    }
+
+    // MARK: - Work Task Escalation Reconciliation (Strict 5-Guardrail Daytime Policy)
+
+    func reconcileWorkEscalation(soonestTask: WorkAlarmSpec?, enabledMorningAlarmIDs: Set<UUID>) async {
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            let manager = AlarmManager.shared
+
+            // 1. ALWAYS cancel all previously stored Work-task AlarmKit UUIDs + any orphaned daemon alarm not belonging to an enabled morning alarm!
+            let previousWorkIDs = Set(storedWorkIDMap.values)
+            let daemonAlarms = (try? manager.alarms) ?? []
+            var toCancel = previousWorkIDs
+            for sysAlarm in daemonAlarms {
+                if !enabledMorningAlarmIDs.contains(sysAlarm.id) {
+                    toCancel.insert(sysAlarm.id)
+                }
+            }
+            for oldID in toCancel {
+                try? manager.cancel(id: oldID)
+            }
+            storedWorkIDMap = [:]
+
+            // 2. Enforce ALL 5 strict preconditions before scheduling a single daytime Work AlarmKit escalation
+            guard let spec = soonestTask else { return }
+            let now = Date()
+            let cal = Calendar.current
+            guard spec.isWorkSession,
+                  !spec.isCompleted,
+                  !spec.wasStarted,
+                  spec.fireDate > now.addingTimeInterval(10.0),
+                  spec.fireDate < spec.endDate,
+                  cal.isDateInToday(spec.startDate),
+                  cal.isDateInToday(spec.fireDate),
+                  manager.authorizationState == .authorized else {
+                return
+            }
+
+            let newUUID = UUID()
+            // Persist BEFORE scheduling so even an abrupt termination can never orphan this UUID
+            storedWorkIDMap = [spec.taskID: newUUID]
+
+            let alert = AlarmPresentation.Alert(
+                title: LocalizedStringResource(stringLiteral: spec.title),
+                stopButton: AlarmButton(text: "Start", textColor: .white, systemImageName: "play.fill")
+            )
+            let attributes = AlarmAttributes(
+                presentation: AlarmPresentation(alert: alert),
+                metadata: DailyOSAlarmMetadata(),
+                tintColor: .indigo
+            )
+            let config = AlarmManager.AlarmConfiguration(
+                countdownDuration: nil,
+                schedule: .fixed(spec.fireDate),
+                attributes: attributes,
+                sound: .default
+            )
+            do {
+                _ = try await manager.schedule(id: newUUID, configuration: config)
+            } catch {
+                var map = storedWorkIDMap
+                map.removeValue(forKey: spec.taskID)
+                storedWorkIDMap = map
+                print("[AlarmKitBridge] Work escalation schedule notice: \(error.localizedDescription)")
+            }
+        }
+        #endif
+    }
+
+    func cancelWorkAlarm(taskID: String) {
+        var map = storedWorkIDMap
+        guard let uuid = map.removeValue(forKey: taskID) else { return }
+        storedWorkIDMap = map
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            try? AlarmManager.shared.cancel(id: uuid)
+            try? AlarmManager.shared.stop(id: uuid)
+        }
+        #endif
+    }
+
+    func cancelAllWorkAlarms() {
+        let uuids = Array(storedWorkIDMap.values)
+        storedWorkIDMap = [:]
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            for uuid in uuids {
+                try? AlarmManager.shared.cancel(id: uuid)
+                try? AlarmManager.shared.stop(id: uuid)
+            }
+        }
+        #endif
+    }
+
+    // MARK: - One-Tap Settings Safety Nuke ("Clear Ghost System Alarms")
+
+    /// Cancels 100% of iOS daemon AlarmKit alarms + all pending/delivered wake alarm notifications,
+    /// then immediately re-syncs ONLY currently enabled morning alarms and valid today Work tasks.
+    func clearAllGhostSystemAlarms() async -> Int {
+        var clearedIDs = Set<UUID>()
+        #if canImport(AlarmKit)
+        if #available(iOS 26.0, *) {
+            let manager = AlarmManager.shared
+            let daemonAlarms = (try? manager.alarms) ?? []
+            for sysAlarm in daemonAlarms {
+                clearedIDs.insert(sysAlarm.id)
+            }
+            clearedIDs.formUnion(storedMorningIDs)
+            clearedIDs.formUnion(storedWorkIDMap.values)
+            for id in clearedIDs {
+                try? manager.cancel(id: id)
+                try? manager.stop(id: id)
+            }
+        }
+        #endif
+        storedMorningIDs = []
+        storedWorkIDMap = [:]
+
+        let clearedNotifCount = await NotificationScheduler.shared.cancelAllWakeAlarmNotifications()
+        await NotificationScheduler.shared.rescheduleAll()
+        FocusNudgeScheduler.shared.rescheduleFromStore()
+
+        return clearedIDs.count > 0 ? clearedIDs.count : clearedNotifCount
+    }
+}
 
 struct QueuedNotificationSummary: Identifiable {
     let id: String
@@ -283,19 +669,23 @@ final class NotificationScheduler: ObservableObject {
         var habitScheduled = 0
         var summaries: [QueuedNotificationSummary] = []
 
-        // 1. Native Repeating Daily / Weekday Wake-Up Alarms (+0s, +30s, +60s Time-Sensitive Bursts)
-        // Uses UNCalendarNotificationTrigger(..., repeats: true) so alarms NEVER silently drop off after a few days!
+        // 1. Reconcile & purge ALL stale/disabled/ghost AlarmKit alarms BEFORE scheduling ONLY enabled alarms!
         let enabledAlarms = alarms.filter { $0.isEnabled }
+        await AlarmKitBridge.shared.reconcileMorningAlarms(enabledAlarms: enabledAlarms)
+
+        // 2. Native Wake-Up Fallback Notifications (+0s, +30s, +60s Time-Sensitive Bursts)
+        // Repeating alarms use ONLY exact AlarmWeekdayMapper weekdays; one-shots use non-repeating future DateComponents!
         let alarmBudgetCap = max(totalScheduled, min(Self.maxPendingLimit - 12, totalScheduled + 30))
 
         for alarm in enabledAlarms {
-            guard totalScheduled < alarmBudgetCap else { break }
+            guard alarm.isEnabled, totalScheduled < alarmBudgetCap else { continue }
 
             let soundFileName = WavFileSynthesizer.ensureSoundscapeWavInstalled(for: alarm.soundscape)
-            let activeDays = alarm.repeatDays.sorted()
-            let isDaily = activeDays.isEmpty || activeDays.count == 7
+            let activeDays = AlarmWeekdayMapper.calendarWeekdays(from: alarm.repeatDays)
+            let isOneShot = activeDays.isEmpty
+            let isEveryDay = activeDays.count == 7
             let staggerOffsets: [Int] = {
-                let neededPerOffset = isDaily ? 1 : activeDays.count
+                let neededPerOffset = (isOneShot || isEveryDay) ? 1 : activeDays.count
                 let slotsLeft = max(0, alarmBudgetCap - totalScheduled)
                 if slotsLeft >= neededPerOffset * 3 { return [0, 30, 60] }
                 if slotsLeft >= neededPerOffset * 2 { return [0, 30] }
@@ -304,7 +694,46 @@ final class NotificationScheduler: ObservableObject {
 
             let nextPreviewDate = alarm.nextTriggerDate(after: now) ?? now
 
-            if isDaily {
+            if isOneShot {
+                guard let oneShotDate = AlarmWeekdayMapper.nextFutureOneShotDate(
+                    hour: alarm.hour,
+                    minute: alarm.minute,
+                    after: now
+                ) else {
+                    continue
+                }
+                let cal = Calendar.current
+                for (burstIdx, secOffset) in staggerOffsets.enumerated() {
+                    guard totalScheduled < alarmBudgetCap else { break }
+                    let burstDate = oneShotDate.addingTimeInterval(TimeInterval(secOffset))
+                    var comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: burstDate)
+                    comps.calendar = cal
+
+                    let content = makeWakeAlarmContent(alarm: alarm, soundFileName: soundFileName, burstIndex: burstIdx)
+                    let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+                    let requestID = "alarm_wake_\(alarm.id.uuidString)_once_\(secOffset)"
+                    let request = UNNotificationRequest(identifier: requestID, content: content, trigger: trigger)
+
+                    do {
+                        try await center.add(request)
+                        totalScheduled += 1
+                        alarmBurstScheduled += 1
+                        if burstIdx == 0 {
+                            summaries.append(
+                                QueuedNotificationSummary(
+                                    id: requestID,
+                                    title: alarm.displayLabel,
+                                    subtitle: "One-time \(alarm.formattedTime)",
+                                    fireDate: oneShotDate,
+                                    isAlarmBurst: true
+                                )
+                            )
+                        }
+                    } catch {
+                        print("[NotificationScheduler] Failed scheduling one-shot alarm: \(error.localizedDescription)")
+                    }
+                }
+            } else if isEveryDay {
                 for (burstIdx, secOffset) in staggerOffsets.enumerated() {
                     guard totalScheduled < alarmBudgetCap else { break }
                     let shifted = shiftedHourMinuteSecond(
@@ -315,7 +744,7 @@ final class NotificationScheduler: ObservableObject {
                     )
 
                     var comps = DateComponents()
-                    comps.calendar = ISOWeekCalendar.current
+                    comps.calendar = Calendar.current
                     comps.hour = shifted.hour
                     comps.minute = shifted.minute
                     comps.second = shifted.second
@@ -356,7 +785,7 @@ final class NotificationScheduler: ObservableObject {
                         )
 
                         var comps = DateComponents()
-                        comps.calendar = ISOWeekCalendar.current
+                        comps.calendar = Calendar.current
                         comps.weekday = shifted.weekday
                         comps.hour = shifted.hour
                         comps.minute = shifted.minute
@@ -386,8 +815,6 @@ final class NotificationScheduler: ObservableObject {
                     )
                 )
             }
-
-            await syncNativeAlarmKitIfAvailable(for: alarm)
         }
 
         // 2. Fill remaining queue slots up to 64 with upcoming habit reminders
@@ -508,75 +935,10 @@ final class NotificationScheduler: ObservableObject {
         return (newHour, newMinute, newSecond, newWeekday)
     }
 
-    private func syncNativeAlarmKitIfAvailable(for alarm: AlarmItem) async {
-        #if canImport(AlarmKit)
-        if #available(iOS 26.0, *) {
-            do {
-                let manager = AlarmManager.shared
-                if manager.authorizationState == .notDetermined {
-                    _ = try await manager.requestAuthorization()
-                }
-                guard manager.authorizationState == .authorized else { return }
-
-                let time = Alarm.Schedule.Relative.Time(hour: alarm.hour, minute: alarm.minute)
-                let weekdays = mapToLocaleWeekdays(Array(alarm.repeatDays))
-                let recurrence: Alarm.Schedule.Relative.Recurrence = weekdays.isEmpty
-                    ? .weekly([.monday, .tuesday, .wednesday, .thursday, .friday, .saturday, .sunday])
-                    : .weekly(weekdays)
-                let schedule = Alarm.Schedule.relative(.init(time: time, repeats: recurrence))
-
-                let alert = AlarmPresentation.Alert(
-                    title: LocalizedStringResource(stringLiteral: alarm.displayLabel),
-                    stopButton: AlarmButton(text: "Start Challenge", textColor: .white, systemImageName: "sun.max.fill")
-                )
-                let attributes = AlarmAttributes(
-                    presentation: AlarmPresentation(alert: alert),
-                    metadata: DailyOSAlarmMetadata(),
-                    tintColor: .orange
-                )
-                let config = AlarmManager.AlarmConfiguration(
-                    countdownDuration: nil,
-                    schedule: schedule,
-                    attributes: attributes,
-                    stopIntent: StartWakeChallengeIntent(alarmID: alarm.id.uuidString),
-                    secondaryIntent: nil,
-                    sound: .default
-                )
-                _ = try await manager.schedule(id: alarm.id, configuration: config)
-            } catch {
-                // Graceful fallback: repeating UNCalendarNotificationTrigger + AlarmAudioManager remain active
-                print("[NotificationScheduler] AlarmKit fallback notice: \(error.localizedDescription)")
-            }
-        }
-        #endif
-    }
-
-    /// Stops any active iOS 26 AlarmKit alert for `alarmID` once Stage 3 completes without deleting tomorrow's repeat.
+    /// Stops any actively alerting iOS 26 AlarmKit alert for `alarmID` without deleting tomorrow's repeat.
     func stopNativeAlarmKitIfActive(for alarmID: UUID) {
-        #if canImport(AlarmKit)
-        if #available(iOS 26.0, *) {
-            try? AlarmManager.shared.stop(id: alarmID)
-        }
-        #endif
+        AlarmKitBridge.shared.stopMorningAlarmIfAlerting(id: alarmID)
     }
-
-    #if canImport(AlarmKit)
-    @available(iOS 26.0, *)
-    private func mapToLocaleWeekdays(_ days: [Int]) -> [Locale.Weekday] {
-        days.compactMap { raw in
-            switch raw {
-            case 1: return .sunday
-            case 2: return .monday
-            case 3: return .tuesday
-            case 4: return .wednesday
-            case 5: return .thursday
-            case 6: return .friday
-            case 7: return .saturday
-            default: return nil
-            }
-        }
-    }
-    #endif
 
     /// Clears delivered wake alerts for today without cancelling tomorrow's repeating calendar triggers.
     func clearDeliveredAlarmNotifications(for alarmID: UUID) {
@@ -592,7 +954,27 @@ final class NotificationScheduler: ObservableObject {
         }
     }
 
-    /// Cancels both pending repeating requests and delivered alerts (used when disabling or deleting an alarm).
+    /// Cancels ALL pending AND delivered wake alarm notifications across every alarm ID (used by Settings safety reset).
+    func cancelAllWakeAlarmNotifications() async -> Int {
+        let pending = await center.pendingNotificationRequests()
+        let pendingIDs = pending
+            .map(\.identifier)
+            .filter { $0.hasPrefix("alarm_wake_") || $0.hasPrefix("alarm_burst_") }
+        if !pendingIDs.isEmpty {
+            center.removePendingNotificationRequests(withIdentifiers: pendingIDs)
+        }
+        let delivered = await center.deliveredNotifications()
+        let deliveredIDs = delivered
+            .map(\.request.identifier)
+            .filter { $0.hasPrefix("alarm_wake_") || $0.hasPrefix("alarm_burst_") }
+        if !deliveredIDs.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: deliveredIDs)
+        }
+        return pendingIDs.count + deliveredIDs.count
+    }
+
+    /// Cancels both pending repeating/one-shot requests, delivered alerts, AND AlarmKit daemon schedules
+    /// (used immediately when disabling, deleting, or editing an alarm).
     func cancelAlarmBurstNotifications(for alarmID: UUID) {
         let wakePrefix = "alarm_wake_\(alarmID.uuidString)_"
         let legacyPrefix = "alarm_burst_\(alarmID.uuidString)_"
@@ -605,11 +987,7 @@ final class NotificationScheduler: ObservableObject {
             }
         }
         clearDeliveredAlarmNotifications(for: alarmID)
-        #if canImport(AlarmKit)
-        if #available(iOS 26.0, *) {
-            try? AlarmManager.shared.stop(id: alarmID)
-        }
-        #endif
+        AlarmKitBridge.shared.cancelMorningAlarm(id: alarmID)
     }
 
     // MARK: - Interactive Notification & Dismissal Handling
@@ -645,12 +1023,21 @@ final class NotificationScheduler: ObservableObject {
             return
         }
 
-        // 2. Wake Alarm Notification Tap (launch AlarmRingingView immediately unless already dismissed today)
+        // 2. Wake Alarm Notification Tap (launch AlarmRingingView ONLY for a valid, enabled, undismissed today alarm)
         if let alarmIDString = userInfo["alarmID"] as? String,
            let alarmUUID = UUID(uuidString: alarmIDString) {
+            let now = Date()
             let alarms = SharedModelContainer.shared.fetchAlarms()
             if let matchingAlarm = alarms.first(where: { $0.id == alarmUUID }) {
-                let fireDate = matchingAlarm.mostRecentTriggerDate(at: Date()) ?? Date()
+                guard matchingAlarm.isEnabled,
+                      let fireDate = AlarmWeekdayMapper.mostRecentValidTriggerDate(for: matchingAlarm, at: now),
+                      now.timeIntervalSince(fireDate) <= 900 else {
+                    clearDeliveredAlarmNotifications(for: matchingAlarm.id)
+                    if !matchingAlarm.isEnabled {
+                        cancelAlarmBurstNotifications(for: matchingAlarm.id)
+                    }
+                    return
+                }
                 let fireDayKey = HabitItem.dateKey(for: fireDate)
                 if AlarmEngine.shared.isAlarmDismissed(alarmID: matchingAlarm.id, dayKey: fireDayKey) {
                     clearDeliveredAlarmNotifications(for: matchingAlarm.id)

@@ -45,6 +45,8 @@ struct SettingsView: View {
     @State private var defaultReflexThresholdMs: Int = WakeQRStorage.defaultReflexThresholdMs
     @State private var practiceBrainGame: BrainGameMode?
     @State private var lastPracticeSummary: String?
+    @State private var isClearingGhostAlarms: Bool = false
+    @State private var ghostAlarmResetMessage: String? = nil
 
     // Google Integration State
     @State private var googleClientIDInput: String = ""
@@ -478,6 +480,52 @@ struct SettingsView: View {
                 }
             }
             .buttonStyle(.plain)
+
+            Divider().overlay(DailyOSTheme.hairline)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    guard !isClearingGhostAlarms else { return }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    isClearingGhostAlarms = true
+                    ghostAlarmResetMessage = nil
+                    Task {
+                        let cleared = await AlarmKitBridge.shared.clearAllGhostSystemAlarms()
+                        isClearingGhostAlarms = false
+                        ghostAlarmResetMessage = "Cleared \(cleared) stuck alarms"
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        iconBadge("bell.slash.fill", color: Color(hex: "#FF6B6B"))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Clear Ghost System Alarms")
+                                .font(.system(size: 15, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color(hex: "#FF6B6B"))
+                            Text("Purges stuck iOS AlarmKit entries & re-syncs enabled alarms")
+                                .font(.system(size: 11, weight: .medium, design: .rounded))
+                                .foregroundStyle(DailyOSTheme.eyebrow)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if isClearingGhostAlarms {
+                            ProgressView().tint(Color(hex: "#FF6B6B"))
+                        } else {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Color(hex: "#FF6B6B").opacity(0.8))
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(isClearingGhostAlarms)
+
+                if let ghostAlarmResetMessage {
+                    Text(ghostAlarmResetMessage)
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(DailyOSTheme.emerald)
+                }
+            }
 
             Divider().overlay(DailyOSTheme.hairline)
 
