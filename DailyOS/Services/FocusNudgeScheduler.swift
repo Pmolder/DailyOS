@@ -171,16 +171,24 @@ final class FocusNudgeScheduler {
                 let farFutureHabitIDSet = Set(farFutureHabits.map(\.id))
                 let protectedOtherCount = nonStale.filter { !farFutureHabitIDSet.contains($0.identifier) }.count
 
-                // Calculate desired Focus slots (Pass 1: all T-5m; Pass 2: soonest unstarted Work session escalations)
-                let pass1Needed = sorted.filter { $0.startDate.addingTimeInterval(-300).timeIntervalSince(now) >= 1.0 }.count
-                let maxEscOffset = TimeInterval(180 + max(0, Self.maxImminentEscalationSlots - 1) * 15)
-                let soonestWorkEntry = sorted.first(where: { entry in
+                // Calculate desired Focus slots:
+                // Pass 1: Universal T-5m AND T-1m for ALL upcoming Regular & Work tasks (next 24h)
+                let pass1Needed = sorted.reduce(0) { acc, entry in
+                    var n = 0
+                    if entry.startDate.addingTimeInterval(-300).timeIntervalSince(now) > 2.0 { n += 1 }
+                    if entry.startDate.addingTimeInterval(-60).timeIntervalSince(now) > 2.0 { n += 1 }
+                    return acc + n
+                }
+                // Pass 2: ALL imminent un-started Work sessions today (`+0m, +1m, +2m, +3m, +5m, +7m, +9m`)
+                let cal = Calendar.current
+                let unstartedWorkEntries = sorted.filter { entry in
                     entry.isWorkSession
                     && !entry.wasStarted
                     && entry.endDate > now
-                    && entry.startDate.addingTimeInterval(maxEscOffset) > now
-                })
-                let pass2MaxNeeded = soonestWorkEntry != nil ? (4 + Self.maxImminentEscalationSlots) : 0
+                    && cal.isDateInToday(entry.startDate)
+                    && entry.startDate.addingTimeInterval(540) > now
+                }
+                let pass2MaxNeeded = min(unstartedWorkEntries.count, 4) * 7
                 let desiredFocusSlots = pass1Needed + pass2MaxNeeded
 
                 let currentNonStaleTotal = protectedOtherCount + farFutureHabits.count
@@ -198,33 +206,31 @@ final class FocusNudgeScheduler {
                 var budgetRemaining = max(0, Self.maxTotalPendingCap - effectiveOtherCount)
 
                 // PASS 1 (Highest Focus Priority):
-                // Schedule the single `T - 5 min` notification for EVERY upcoming Regular AND Work task in next 24h!
+                // Schedule universal `T - 5 min` AND `T - 1 min` for EVERY upcoming Regular & Work task in next 24h!
                 for entry in sorted {
                     guard budgetRemaining > 0 else { break }
-                    let used = self.schedulePre5HeadsUp(for: entry, slotBudget: budgetRemaining)
+                    let used = self.scheduleUniversalPreStartReminders(for: entry, slotBudget: budgetRemaining)
                     budgetRemaining -= used
                 }
 
-                // PASS 2 (Soonest Upcoming Unstarted Work Session ONLY):
-                // Schedule -1m, +0m, +1m, +2m, and dynamically capped 15s escalation bursts (T+3:00, T+3:15, ...)
-                // STRICTLY ONLY for the soonest upcoming Work session (`isWorkSession == true`)!
-                if let imminentWork = soonestWorkEntry, budgetRemaining > 0 {
+                // PASS 2 (All Imminent Un-Started Work Sessions Today):
+                // Schedule `+0m, +1m, +2m` and `+3m, +5m, +7m, +9m` pull-in alerts (strictly scoped per taskKey!)
+                for workEntry in unstartedWorkEntries.prefix(4) {
+                    guard budgetRemaining > 0 else { break }
                     let used = self.scheduleWorkFollowUpAndEscalations(
-                        for: imminentWork,
-                        maxEscalationSlots: Self.maxImminentEscalationSlots,
+                        for: workEntry,
                         slotBudget: budgetRemaining
                     )
                     budgetRemaining -= used
                 }
 
-                // Reconcile daytime Work AlarmKit escalation through AlarmKitBridge (cancels all stale Work UUIDs first;
-                // only schedules ONE fixed Work AlarmKit alert if strictly today, Work, unstarted, uncompleted, >10s away, <endDate).
+                // Reconcile daytime Work AlarmKit pull-ins across ALL qualifying un-started Work tasks today!
                 let enabledMorningIDs = Set(
                     SharedModelContainer.shared.fetchAlarms()
                         .filter { $0.isEnabled }
                         .map(\.id)
                 )
-                let workSpec: AlarmKitBridge.WorkAlarmSpec? = soonestWorkEntry.map { work in
+                let workSpecs: [AlarmKitBridge.WorkAlarmSpec] = unstartedWorkEntries.prefix(4).map { work in
                     AlarmKitBridge.WorkAlarmSpec(
                         taskID: work.taskID,
                         title: work.title,
@@ -237,8 +243,8 @@ final class FocusNudgeScheduler {
                     )
                 }
                 Task { @MainActor in
-                    await AlarmKitBridge.shared.reconcileWorkEscalation(
-                        soonestTask: workSpec,
+                    await AlarmKitBridge.shared.reconcileWorkEscalations(
+                        tasks: workSpecs,
                         enabledMorningAlarmIDs: enabledMorningIDs
                     )
                 }
@@ -246,26 +252,23 @@ final class FocusNudgeScheduler {
         }
     }
 
-    // MARK: - Pass 1: Single Calm `T - 5 min` Notification (ALL Upcoming Regular & Work Tasks)
+    /// Real diagnostic count of queued Focus alerts in `UNUserNotificationCenter` (for Settings).
+    func countQueuedFocusAlerts() async -> Int {
+        let requests = await center.pendingNotificationRequests()
+        return requests.filter { $0.identifier.hasPrefix(Self.idPrefix) }.count
+    }
+
+    // MARK: - Pass 1: Universal `T - 5 min` AND `T - 1 min` Reminders (ALL Regular & Work Tasks)
 
     @discardableResult
-    private func schedulePre5HeadsUp(for entry: TimedFocusEntry, slotBudget: Int) -> Int {
+    private func scheduleUniversalPreStartReminders(for entry: TimedFocusEntry, slotBudget: Int) -> Int {
         guard slotBudget > 0 else { return 0 }
         let now = Date()
-        let pre5Interval = entry.startDate.addingTimeInterval(-300).timeIntervalSince(now)
-        guard pre5Interval >= 1.0 else { return 0 }
-
         let safeID = sanitizeID(entry.taskID)
         let startHHmm = formatHHmm(entry.startDate)
+        var used = 0
 
-        let content = UNMutableNotificationContent()
-        content.title = "\(startHHmm) • \(entry.title)"
-        content.body = "Starts in 5 min"
-        content.sound = .default
-        content.interruptionLevel = .timeSensitive
-        content.threadIdentifier = entry.isWorkSession ? "focus_work_\(safeID)" : "focus_reg_\(safeID)"
-        content.userInfo = [
-            "type": Self.pre5HeadsUpType,
+        let baseInfo: [String: Any] = [
             "taskID": entry.taskID,
             "safeID": safeID,
             "taskTitle": entry.title,
@@ -277,18 +280,62 @@ final class FocusNudgeScheduler {
             "requiresPhotoProof": entry.isWorkSession && entry.requiresPhotoProof
         ]
 
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: pre5Interval, repeats: false)
-        let req = UNNotificationRequest(identifier: "\(Self.idPrefix)\(safeID)_pre5", content: content, trigger: trigger)
-        center.add(req, withCompletionHandler: nil)
-        return 1
+        // 1. T - 5 min (for EVERY task: Regular AND Work)
+        if used < slotBudget {
+            let pre5Interval = entry.startDate.addingTimeInterval(-300).timeIntervalSince(now)
+            if pre5Interval > 2.0 {
+                let content = UNMutableNotificationContent()
+                content.title = "In 5 min: \(entry.title)"
+                content.body = "Starts at \(startHHmm)"
+                content.sound = .default
+                content.interruptionLevel = .timeSensitive
+                content.threadIdentifier = entry.isWorkSession ? "focus_work_\(safeID)" : "focus_reg_\(safeID)"
+                var info = baseInfo
+                info["type"] = Self.pre5HeadsUpType
+                content.userInfo = info
+
+                let req = UNNotificationRequest(
+                    identifier: "\(Self.idPrefix)\(safeID)_m5",
+                    content: content,
+                    trigger: UNTimeIntervalNotificationTrigger(timeInterval: pre5Interval, repeats: false)
+                )
+                center.add(req, withCompletionHandler: nil)
+                used += 1
+            }
+        }
+
+        // 2. T - 1 min (for EVERY task: Regular AND Work)
+        if used < slotBudget {
+            let pre1Interval = entry.startDate.addingTimeInterval(-60).timeIntervalSince(now)
+            if pre1Interval > 2.0 {
+                let content = UNMutableNotificationContent()
+                content.title = "In 1 min: \(entry.title)"
+                content.body = "Starts at \(startHHmm)"
+                content.sound = .default
+                content.interruptionLevel = .timeSensitive
+                content.threadIdentifier = entry.isWorkSession ? "focus_work_\(safeID)" : "focus_reg_\(safeID)"
+                var info = baseInfo
+                info["type"] = Self.pre1HeadsUpType
+                content.userInfo = info
+
+                let req = UNNotificationRequest(
+                    identifier: "\(Self.idPrefix)\(safeID)_m1",
+                    content: content,
+                    trigger: UNTimeIntervalNotificationTrigger(timeInterval: pre1Interval, repeats: false)
+                )
+                center.add(req, withCompletionHandler: nil)
+                used += 1
+            }
+        }
+
+        return used
     }
 
-    // MARK: - Pass 2: Soonest Work Session ONLY (-1m, +0m, +1m, +2m, and Dynamically Capped T+3m 15s Bursts)
+    // MARK: - Pass 2: Un-Started Work Pull-In Alerts (`+0m, +1m, +2m` & `+3m, +5m, +7m, +9m` Backup Alarm Sound)
 
     @discardableResult
     private func scheduleWorkFollowUpAndEscalations(
         for entry: TimedFocusEntry,
-        maxEscalationSlots: Int,
         slotBudget: Int
     ) -> Int {
         guard entry.isWorkSession, slotBudget > 0 else { return 0 }
@@ -309,35 +356,11 @@ final class FocusNudgeScheduler {
             "requiresPhotoProof": entry.requiresPhotoProof
         ]
 
-        // 1. T - 1 min
-        if scheduledCount < slotBudget {
-            let interval = entry.startDate.addingTimeInterval(-60).timeIntervalSince(now)
-            if interval >= 1.0 {
-                let content = UNMutableNotificationContent()
-                content.title = "In 1 min: \(entry.title)"
-                content.body = "Starts at \(startHHmm)"
-                content.sound = .default
-                content.interruptionLevel = .timeSensitive
-                content.threadIdentifier = "focus_work_\(safeID)"
-                var info = baseUserInfo
-                info["type"] = Self.pre1HeadsUpType
-                content.userInfo = info
-
-                let req = UNNotificationRequest(
-                    identifier: "\(Self.idPrefix)\(safeID)_pre1",
-                    content: content,
-                    trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
-                )
-                center.add(req, withCompletionHandler: nil)
-                scheduledCount += 1
-            }
-        }
-
-        // 2. T + 0m, T + 1m, T + 2m (each evaluated independently!)
-        let startSteps: [(idx: Int, secs: TimeInterval, body: String)] = [
-            (0, 0, "Time to start"),
-            (1, 60, "Started 1 min ago"),
-            (2, 120, "Started 2 min ago")
+        // 1. T + 0m, T + 1m, T + 2m Time-Sensitive Start & Late Nudges
+        let startSteps: [(idx: Int, secs: TimeInterval, title: String, body: String)] = [
+            (0, 0, "Start now: \(entry.title)", "Tap to open DailyOS and press Start."),
+            (1, 60, entry.title, "Started 1 min ago — tap to start."),
+            (2, 120, entry.title, "Started 2 min ago — tap to start.")
         ]
 
         for step in startSteps {
@@ -347,7 +370,7 @@ final class FocusNudgeScheduler {
             guard interval >= 1.0, fireDate < entry.endDate else { continue }
 
             let content = UNMutableNotificationContent()
-            content.title = entry.title
+            content.title = step.title
             content.body = step.body
             content.sound = .default
             content.interruptionLevel = .timeSensitive
@@ -358,7 +381,7 @@ final class FocusNudgeScheduler {
             content.userInfo = info
 
             let req = UNNotificationRequest(
-                identifier: "\(Self.idPrefix)\(safeID)_s\(step.idx)",
+                identifier: "\(Self.idPrefix)\(safeID)_p\(step.idx)",
                 content: content,
                 trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
             )
@@ -366,36 +389,33 @@ final class FocusNudgeScheduler {
             scheduledCount += 1
         }
 
-        // 3. T + 3 min & Every 15 Seconds After (`T+3:00`, `T+3:15`, `T+3:30`, ... dynamically capped to remaining budget <= 58)
-        let dynamicEscalationCap = min(maxEscalationSlots, max(0, slotBudget - scheduledCount))
-        if dynamicEscalationCap > 0 {
-            WavFileSynthesizer.ensureCustomSoundsInstalled()
-            for idx in 0..<dynamicEscalationCap {
-                guard scheduledCount < slotBudget else { break }
-                let offsetSecs = TimeInterval(180 + idx * 15)
-                let fireDate = entry.startDate.addingTimeInterval(offsetSecs)
-                let interval = fireDate.timeIntervalSince(now)
-                guard interval >= 1.0, fireDate < entry.endDate else { continue }
+        // 2. T + 3m, +5m, +7m, +9m (up to endDate) Backup Time-Sensitive Alarm-Sound Pull-Ins
+        let escalationMinutes = [3, 5, 7, 9]
+        WavFileSynthesizer.ensureCustomSoundsInstalled()
+        for (idx, mins) in escalationMinutes.enumerated() {
+            guard scheduledCount < slotBudget else { break }
+            let fireDate = entry.startDate.addingTimeInterval(TimeInterval(mins * 60))
+            let interval = fireDate.timeIntervalSince(now)
+            guard interval >= 1.0, fireDate < entry.endDate else { continue }
 
-                let content = UNMutableNotificationContent()
-                content.title = "\(startHHmm) • \(entry.title)"
-                content.body = "Tap to start Work Session"
-                content.sound = UNNotificationSound(named: UNNotificationSoundName("focus_warning.wav"))
-                content.interruptionLevel = .timeSensitive
-                content.threadIdentifier = "focus_work_\(safeID)"
-                var info = baseUserInfo
-                info["type"] = Self.taskEscalationType
-                info["escalationIndex"] = idx
-                content.userInfo = info
+            let content = UNMutableNotificationContent()
+            content.title = "\(startHHmm) • \(entry.title)"
+            content.body = "Work session waiting — tap to open DailyOS and press Start."
+            content.sound = UNNotificationSound(named: UNNotificationSoundName("focus_warning.wav"))
+            content.interruptionLevel = .timeSensitive
+            content.threadIdentifier = "focus_work_\(safeID)"
+            var info = baseUserInfo
+            info["type"] = Self.taskEscalationType
+            info["escalationIndex"] = idx
+            content.userInfo = info
 
-                let req = UNNotificationRequest(
-                    identifier: "\(Self.idPrefix)\(safeID)_esc\(idx)",
-                    content: content,
-                    trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
-                )
-                center.add(req, withCompletionHandler: nil)
-                scheduledCount += 1
-            }
+            let req = UNNotificationRequest(
+                identifier: "\(Self.idPrefix)\(safeID)_esc\(mins)m",
+                content: content,
+                trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
+            )
+            center.add(req, withCompletionHandler: nil)
+            scheduledCount += 1
         }
 
         return scheduledCount
@@ -492,7 +512,7 @@ final class FocusNudgeScheduler {
               let burstIdx = userInfo["burstIndex"] as? Int,
               burstIdx > 0 else { return }
 
-        let oldIDs = (0..<min(burstIdx, 3)).map { "\(Self.idPrefix)\(safeID)_s\($0)" }
+        let oldIDs = (0..<min(burstIdx, 3)).map { "\(Self.idPrefix)\(safeID)_p\($0)" }
         center.removeDeliveredNotifications(withIdentifiers: oldIDs)
     }
 

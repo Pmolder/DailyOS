@@ -128,6 +128,18 @@ struct FocusTabView: View {
                         // 1. Fixed-Height Crisp Header Bar
                         topHeaderBar
 
+                        // 1b. Dual Active Timers Top Strip (Shown ONLY when 2+ overlapping Work sessions are active)
+                        if sessionEngine.activeSessions.count >= 2 {
+                            ActiveDualTimerStripView(
+                                sessions: sessionEngine.orderedActiveSessions,
+                                onSelect: { key in
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    sessionEngine.selectSession(taskKey: key, openTimerSheet: true)
+                                }
+                            )
+                            .transition(.dailyCardSpring)
+                        }
+
                         // 2. Main Content: Day View vs Week Overview
                         if viewMode == .day {
                             dayModeContent
@@ -312,16 +324,16 @@ struct FocusTabView: View {
                             switch entry {
                             case .task(let task):
                                 let _ = photoProofScheduler.logRevision
-                                let _ = sessionEngine.remainingSeconds
                                 let now = Date()
-                                let isLive = sessionEngine.activeSession?.id == task.id.uuidString
+                                let isFocusWork = task.isWorkSession
+                                let isLive = sessionEngine.isSessionActive(taskKey: task.id.uuidString)
                                 let isInActiveWindow: Bool = {
                                     guard let start = task.startTime else { return false }
                                     let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
                                     return start <= now && now < end
                                 }()
                                 let isMissedWork: Bool = {
-                                    guard task.isWorkSession, !task.isCompleted, !isLive, let start = task.startTime else { return false }
+                                    guard isFocusWork, !task.isCompleted, !isLive, let start = task.startTime else { return false }
                                     let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
                                     return end <= now && !task.wasStarted && task.workedMinutes == 0
                                 }()
@@ -334,9 +346,9 @@ struct FocusTabView: View {
                                     onTapCard: {
                                         if isMissedWork {
                                             enterRescheduleMode(for: task)
-                                        } else if isLive && task.isWorkSession {
-                                            sessionEngine.shouldPresentTimerSheet = true
-                                        } else if isInActiveWindow && task.isWorkSession && !task.isCompleted {
+                                        } else if isLive && isFocusWork {
+                                            sessionEngine.selectSession(taskKey: task.id.uuidString, openTimerSheet: true)
+                                        } else if isInActiveWindow && isFocusWork && !task.isCompleted {
                                             launchWorkTimer(for: task)
                                         } else {
                                             editingTask = task
@@ -349,13 +361,18 @@ struct FocusTabView: View {
                                 .staggeredEntrance(index: idx)
                                 .transition(.dailyCardSpring)
                                 .contextMenu {
-                                    Button {
-                                        setTaskWorkMode(task, isWork: !task.isWorkSession)
-                                    } label: {
-                                        Label(
-                                            task.isWorkSession ? "Set as Regular Task" : "Set as Work Session",
-                                            systemImage: task.isWorkSession ? "calendar" : "bolt.fill"
-                                        )
+                                    if isFocusWork {
+                                        Button {
+                                            setTaskWorkMode(task, isWork: false)
+                                        } label: {
+                                            Label("Switch to Regular", systemImage: "calendar")
+                                        }
+                                    } else {
+                                        Button {
+                                            setTaskWorkMode(task, isWork: true)
+                                        } label: {
+                                            Label("Set to Focus", systemImage: "bolt.fill")
+                                        }
                                     }
                                     if isMissedWork {
                                         Button { enterRescheduleMode(for: task) } label: {
@@ -377,34 +394,33 @@ struct FocusTabView: View {
                                 let _ = photoProofScheduler.logRevision
                                 let _ = calendarCompletions.revision
                                 let _ = calendarWorkMode.revision
-                                let _ = sessionEngine.remainingSeconds
                                 let now = Date()
                                 let calKey = CalendarPhotoProofStore.stableKey(for: block)
                                 let completionKey = CalendarEventCompletionStore.eventKey(for: block)
-                                let isWork = calendarWorkMode.isWorkSession(block)
-                                let isOptedIn = isWork && CalendarPhotoProofStore.isEnabled(forKey: calKey)
+                                let isFocusWork = calendarWorkMode.isWorkSession(block)
+                                let isOptedIn = isFocusWork && CalendarPhotoProofStore.isEnabled(forKey: calKey)
                                 let isDone = calendarCompletions.isCompleted(eventKey: completionKey)
                                 let workedMins = calendarCompletions.workedMinutes(forKey: completionKey)
                                 let wasStarted = calendarCompletions.wasStarted(forKey: completionKey)
-                                let isLiveBlock = isWork && sessionEngine.activeSession?.id == block.id
+                                let isLiveBlock = isFocusWork && sessionEngine.isSessionActive(taskKey: block.id)
                                 let isBlockInActiveWindow = block.startDate <= now && now < block.endDate
 
                                 SyncedFocusBlockRow(
                                     block: block,
                                     isCurrent: isLiveBlock,
                                     isCompleted: isDone,
-                                    isWorkSession: isWork,
+                                    isWorkSession: isFocusWork,
                                     workedMinutes: workedMins,
                                     wasStarted: wasStarted,
                                     isPhotoProofEnabled: isOptedIn,
                                     proofRecord: PhotoProofLogStore.record(for: calKey) ?? PhotoProofLogStore.record(for: block.id),
                                     onToggleComplete: {
-                                        toggleSyncedBlockCompletion(block, calKey: calKey, completionKey: completionKey, isWork: isWork)
+                                        toggleSyncedBlockCompletion(block, calKey: calKey, completionKey: completionKey, isWork: isFocusWork)
                                     },
                                     onTapCard: {
-                                        if isLiveBlock && isWork {
-                                            sessionEngine.shouldPresentTimerSheet = true
-                                        } else if isWork && isBlockInActiveWindow && !isDone {
+                                        if isLiveBlock && isFocusWork {
+                                            sessionEngine.selectSession(taskKey: block.id, openTimerSheet: true)
+                                        } else if isFocusWork && isBlockInActiveWindow && !isDone {
                                             launchWorkTimer(for: block, isOptedIn: isOptedIn)
                                         }
                                     },
@@ -415,13 +431,18 @@ struct FocusTabView: View {
                                 .staggeredEntrance(index: idx)
                                 .transition(.dailyCardSpring)
                                 .contextMenu {
-                                    Button {
-                                        setSyncedBlockWorkMode(block, isWork: !isWork)
-                                    } label: {
-                                        Label(
-                                            isWork ? "Set as Regular Task" : "Set as Work Session",
-                                            systemImage: isWork ? "calendar" : "bolt.fill"
-                                        )
+                                    if isFocusWork {
+                                        Button {
+                                            setSyncedBlockWorkMode(block, isWork: false)
+                                        } label: {
+                                            Label("Switch to Regular", systemImage: "calendar")
+                                        }
+                                    } else {
+                                        Button {
+                                            setSyncedBlockWorkMode(block, isWork: true)
+                                        } label: {
+                                            Label("Set to Focus", systemImage: "bolt.fill")
+                                        }
                                     }
                                     if let manualID = block.manualBlockID {
                                         Button(role: .destructive) {
@@ -453,7 +474,8 @@ struct FocusTabView: View {
 
                         ForEach(Array(anytimeTasks.enumerated()), id: \.element.id) { idx, task in
                             let _ = photoProofScheduler.logRevision
-                            let isLive = sessionEngine.activeSession?.id == task.id.uuidString
+                            let isFocusWork = task.isWorkSession
+                            let isLive = sessionEngine.isSessionActive(taskKey: task.id.uuidString)
                             FocusTaskCardRow(
                                 task: task,
                                 isLiveNow: isLive,
@@ -462,7 +484,7 @@ struct FocusTabView: View {
                                 onToggleComplete: { toggleTaskCompletion(task) },
                                 onTapCard: {
                                     if isLive {
-                                        sessionEngine.shouldPresentTimerSheet = true
+                                        sessionEngine.selectSession(taskKey: task.id.uuidString, openTimerSheet: true)
                                     } else {
                                         editingTask = task
                                     }
@@ -474,13 +496,18 @@ struct FocusTabView: View {
                             .staggeredEntrance(index: idx)
                             .transition(.dailyCardSpring)
                             .contextMenu {
-                                Button {
-                                    setTaskWorkMode(task, isWork: !task.isWorkSession)
-                                } label: {
-                                    Label(
-                                        task.isWorkSession ? "Set as Regular Task" : "Set as Work Session",
-                                        systemImage: task.isWorkSession ? "calendar" : "bolt.fill"
-                                    )
+                                if isFocusWork {
+                                    Button {
+                                        setTaskWorkMode(task, isWork: false)
+                                    } label: {
+                                        Label("Switch to Regular", systemImage: "calendar")
+                                    }
+                                } else {
+                                    Button {
+                                        setTaskWorkMode(task, isWork: true)
+                                    } label: {
+                                        Label("Set to Focus", systemImage: "bolt.fill")
+                                    }
                                 }
                                 Button { moveTaskToTomorrow(task) } label: {
                                     Label("Move to Tomorrow", systemImage: "arrow.right.circle")
@@ -875,7 +902,8 @@ struct FocusTabView: View {
         if task.isCompleted {
             PhotoProofScheduler.shared.cancelProofs(for: taskID)
             FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: taskID)
-            if sessionEngine.activeSession?.id == taskID {
+            if sessionEngine.isSessionActive(taskKey: taskID) {
+                sessionEngine.selectSession(taskKey: taskID)
                 sessionEngine.endCurrentSession(markDismissedIfScheduled: true)
             }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -899,7 +927,8 @@ struct FocusTabView: View {
             PhotoProofScheduler.shared.cancelProofs(for: calKey)
             PhotoProofScheduler.shared.cancelProofs(for: block.id)
             FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: block.id)
-            if sessionEngine.activeSession?.id == block.id {
+            if sessionEngine.isSessionActive(taskKey: block.id) {
+                sessionEngine.selectSession(taskKey: block.id)
                 sessionEngine.endCurrentSession(markDismissedIfScheduled: true)
             }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -1068,7 +1097,8 @@ struct FocusTabView: View {
         PhotoProofScheduler.shared.cancelProofs(for: taskID)
         PhotoProofLogStore.clearRecord(for: taskID)
         FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: taskID)
-        if sessionEngine.activeSession?.id == taskID {
+        if sessionEngine.isSessionActive(taskKey: taskID) {
+            sessionEngine.selectSession(taskKey: taskID)
             sessionEngine.endCurrentSession(markDismissedIfScheduled: true)
         }
         modelContext.delete(task)
@@ -1758,12 +1788,62 @@ private struct SyncedFocusBlockRow: View {
 
 // MARK: - Work Session Active Timer Sheet (Single Dynamic Start/Pause/Resume + Finish Early With Mandatory Reason)
 
+// MARK: - Isolated Dual-Timer Top Strip (Observes TickBus Only — Zero Card List / ContextMenu Flicker!)
+
+private struct ActiveDualTimerStripView: View {
+    @ObservedObject private var tickBus = FocusTimerTickBus.shared
+    let sessions: [FocusAutoSessionEngine.ActiveFocusSession]
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        let now = tickBus.now
+        HStack(spacing: 8) {
+            ForEach(sessions.prefix(3)) { session in
+                let isWorking = session.isTrackingDeepWork
+                let dotColor = isWorking ? DailyOSTheme.emerald : Color(hex: "#F59E0B")
+                let remainingText = FocusAutoSessionEngine.shared.formattedShortRemaining(for: session, at: now)
+
+                Button {
+                    onSelect(session.taskKey)
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 7, height: 7)
+                        Text(session.title)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(0)
+                        Text("· \(remainingText)")
+                            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(dotColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .background(DailyOSTheme.inputSurface, in: Capsule())
+                    .overlay(Capsule().stroke(dotColor.opacity(0.35), lineWidth: 1))
+                }
+                .buttonStyle(MidnightPressButtonStyle())
+            }
+        }
+    }
+}
+
 struct FocusActiveTimerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var sessionEngine = FocusAutoSessionEngine.shared
+    @ObservedObject private var tickBus = FocusTimerTickBus.shared
 
     @State private var celebrationBounceTrigger: Int = 0
     @State private var showingFinishEarlySheet: Bool = false
+    @Namespace private var dualTimerSwitchNS
     private let presets: [Int] = [15, 25, 45, 60, 90]
 
     private static let amber = Color(hex: "#F59E0B")
@@ -1794,6 +1874,8 @@ struct FocusActiveTimerSheet: View {
     }
 
     var body: some View {
+        let now = tickBus.now
+        let orderedSessions = sessionEngine.orderedActiveSessions
         ZStack {
             DailyOSTheme.canvas.ignoresSafeArea()
 
@@ -1829,6 +1911,59 @@ struct FocusActiveTimerSheet: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
+
+                // Compact Dual-Timer Switcher Strip (Pinned at Top ONLY when 2+ Overlapping Sessions Are Active)
+                if orderedSessions.count >= 2 && sessionEngine.completionOverlay == .none {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(orderedSessions) { session in
+                                let isSelected = session.taskKey == sessionEngine.activeSession?.taskKey
+                                let dotColor = session.isTrackingDeepWork ? DailyOSTheme.emerald : Self.amber
+                                let remainingText = sessionEngine.formattedShortRemaining(for: session, at: now)
+
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(ProMotionSpring.glide) {
+                                        sessionEngine.selectSession(taskKey: session.taskKey)
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(dotColor)
+                                            .frame(width: 7, height: 7)
+                                        Text(session.title)
+                                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                                            .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.68))
+                                            .lineLimit(1)
+                                            .frame(maxWidth: 112, alignment: .leading)
+                                        Text("· \(remainingText)")
+                                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                                            .monospacedDigit()
+                                            .foregroundStyle(isSelected ? dotColor : DailyOSTheme.eyebrow)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background {
+                                        if isSelected {
+                                            Capsule()
+                                                .fill(dotColor.opacity(0.16))
+                                                .overlay(Capsule().stroke(dotColor.opacity(0.55), lineWidth: 1.2))
+                                                .matchedGeometryEffect(id: "activeTimerSwitchPill", in: dualTimerSwitchNS)
+                                        } else {
+                                            Capsule()
+                                                .fill(DailyOSTheme.inputSurface)
+                                                .overlay(Capsule().stroke(DailyOSTheme.hairline, lineWidth: 1))
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    }
+                    .padding(.top, 12)
+                }
 
                 Spacer()
 
@@ -2088,9 +2223,12 @@ struct FocusActiveTimerSheet: View {
                 sessionTitle: sessionEngine.sessionTitle,
                 workedMinutes: sessionEngine.activeMinutesLoggedForSession,
                 onConfirm: { reason in
-                    sessionEngine.finishEarly(reason: reason)
+                    let targetKey = sessionEngine.activeSession?.taskKey
+                    sessionEngine.finishEarly(reason: reason, taskKey: targetKey)
                     showingFinishEarlySheet = false
-                    dismiss()
+                    if sessionEngine.activeSessions.isEmpty {
+                        dismiss()
+                    }
                 }
             )
             .presentationDetents([.medium])

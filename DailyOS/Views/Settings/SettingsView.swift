@@ -69,6 +69,7 @@ struct SettingsView: View {
     @State private var calendarAuthStatus: EKAuthorizationStatus = .notDetermined
     @State private var motionAuthStatus: CMAuthorizationStatus = .notDetermined
     @State private var photosAuthStatus: PHAuthorizationStatus = .notDetermined
+    @State private var queuedFocusAlertsCount: Int = 0
 
     var body: some View {
         NavigationStack {
@@ -1146,6 +1147,16 @@ struct SettingsView: View {
             Divider().overlay(DailyOSTheme.hairline)
 
             statusRow(
+                icon: "bell.and.waves.left.and.right.fill",
+                iconColor: DailyOSTheme.skyGlow,
+                title: "Queued Focus Alerts",
+                value: "\(queuedFocusAlertsCount)",
+                valueColor: queuedFocusAlertsCount > 0 ? DailyOSTheme.emerald : DailyOSTheme.eyebrow
+            )
+
+            Divider().overlay(DailyOSTheme.hairline)
+
+            statusRow(
                 icon: "app.badge.checkmark.fill",
                 iconColor: Color(hex: "#A78BFA"),
                 title: "Installed Version",
@@ -1265,6 +1276,7 @@ struct SettingsView: View {
         photosAuthStatus = PHPhotoLibrary.authorizationStatus(for: .addOnly)
         Task {
             await notificationScheduler.refreshAuthorizationStatus()
+            queuedFocusAlertsCount = await FocusNudgeScheduler.shared.countQueuedFocusAlerts()
         }
     }
 
@@ -1279,8 +1291,8 @@ struct SettingsView: View {
     }
 
     private var installedVersionDisplay: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.3"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "27"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.6"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "28"
         return "v\(short) (Build \(build))"
     }
 

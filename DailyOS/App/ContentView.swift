@@ -187,6 +187,7 @@ struct ContentView: View {
                 focusManager.pauseBackgroundTimerIfIdle()
                 photoProofScheduler.pauseBackgroundTimerIfIdle()
                 AlarmAudioManager.shared.deactivateAudioSessionIfIdle()
+                FocusNudgeScheduler.shared.rescheduleFromStore()
                 WidgetSyncCoordinator.syncSnapshotFromStore()
                 Task {
                     await DailyNotificationManager.shared.refreshScheduledNotifications()

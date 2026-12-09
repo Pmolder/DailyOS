@@ -100,7 +100,7 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
             completionHandler([])
             return
         } else if let type = userInfo["type"] as? String,
-                  (type == FocusNudgeScheduler.startNudgeType || type == FocusNudgeScheduler.pre1HeadsUpType) {
+                  type == FocusNudgeScheduler.startNudgeType {
             Task { @MainActor in
                 let taskID = (userInfo["taskID"] as? String) ?? ""
                 guard FocusAutoSessionEngine.shared.isScheduledTaskCurrentlyWorkSession(taskID: taskID) else {
@@ -110,11 +110,14 @@ final class DailyOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
                     completionHandler([])
                     return
                 }
-                if type == FocusNudgeScheduler.startNudgeType {
-                    FocusNudgeScheduler.shared.handleDeliveredNudgeReplacement(userInfo: userInfo)
-                }
+                FocusNudgeScheduler.shared.handleDeliveredNudgeReplacement(userInfo: userInfo)
                 completionHandler([.banner, .list, .sound])
             }
+            return
+        } else if let type = userInfo["type"] as? String,
+                  (type == FocusNudgeScheduler.pre5HeadsUpType || type == FocusNudgeScheduler.pre1HeadsUpType) {
+            // Universal T-5m and T-1m pre-start notifications apply to BOTH Regular and Work tasks!
+            completionHandler([.banner, .list, .sound])
             return
         } else if let type = userInfo["type"] as? String, type == "focus_task_alarm" {
             let taskID = (userInfo["taskID"] as? String) ?? "active_focus_task"

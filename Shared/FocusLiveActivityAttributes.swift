@@ -148,6 +148,13 @@ struct FocusActivityAttributes: ActivityAttributes {
             return nil
         }
 
+        /// Strictly clamped non-empty ClosedRange<Date> so SwiftUI `timerInterval:` never receives a reversed or zero-length range.
+        var safeTimerRange: ClosedRange<Date> {
+            let safeStart = min(startDate, endDate.addingTimeInterval(-1))
+            let safeEnd = max(endDate, safeStart.addingTimeInterval(1))
+            return safeStart...safeEnd
+        }
+
         /// Clean static scheduled window (e.g. `"06:15–07:00"`), falling back to `startDate`/`endDate`.
         var resolvedTimeRangeLabel: String {
             let trimmed = timeRangeLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -162,15 +169,18 @@ struct FocusActivityAttributes: ActivityAttributes {
         }
     }
 
+    var taskKey: String
     var taskTitle: String
     var accentHex: String
     var timeWindowLabel: String
 
     init(
+        taskKey: String = "",
         taskTitle: String,
         accentHex: String = "#60A5FA",
         timeWindowLabel: String = "WORK SESSION"
     ) {
+        self.taskKey = taskKey
         self.taskTitle = taskTitle
         self.accentHex = accentHex
         self.timeWindowLabel = timeWindowLabel

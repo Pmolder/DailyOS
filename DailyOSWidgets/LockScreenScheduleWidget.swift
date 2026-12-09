@@ -1,11 +1,12 @@
 import WidgetKit
 import SwiftUI
 
-// MARK: - Zero-Touch Lock Screen Schedule Widget (.accessoryRectangular)
+// MARK: - Zero-Touch Multi-Task Lock Screen Schedule Widget (.accessoryRectangular)
 
 struct LockScreenScheduleEntry: TimelineEntry {
     let date: Date
-    let currentBlock: WidgetScheduleBlock?
+    /// All currently overlapping active blocks sorted by `endDate` ascending (soonest-ending first).
+    let activeBlocks: [WidgetScheduleBlock]
     let nextBlock: WidgetScheduleBlock?
     let followingBlock: WidgetScheduleBlock?
 }
@@ -15,14 +16,16 @@ struct LockScreenScheduleProvider: TimelineProvider {
         let now = Date()
         return LockScreenScheduleEntry(
             date: now,
-            currentBlock: WidgetScheduleBlock(
-                id: "sample-now",
-                title: "Study",
-                startDate: now,
-                endDate: now.addingTimeInterval(3600),
-                isWorkSession: true,
-                isCompleted: false
-            ),
+            activeBlocks: [
+                WidgetScheduleBlock(
+                    id: "sample-now",
+                    title: "Study",
+                    startDate: now,
+                    endDate: now.addingTimeInterval(3600),
+                    isWorkSession: true,
+                    isCompleted: false
+                )
+            ],
             nextBlock: WidgetScheduleBlock(
                 id: "sample-next",
                 title: "Gym",
@@ -51,7 +54,7 @@ struct LockScreenScheduleProvider: TimelineProvider {
         let snap = WidgetBridge.loadSnapshot()
         let blocks = Self.activeAndUpcomingBlocks(from: snap.todayScheduleBlocks, after: now)
 
-        // Build exact zero-touch transition instants: now + every startDate & endDate in the next 24h
+        // Exact zero-touch transition instants: now + every block's startDate & endDate over the next 24h
         let horizon = now.addingTimeInterval(24 * 3600)
         var instants: [Date] = [now]
         for b in blocks {
@@ -73,7 +76,6 @@ struct LockScreenScheduleProvider: TimelineProvider {
             if uniqueDates.count >= 48 { break }
         }
 
-        // When no transition exists yet, schedule a gentle 15-minute refresh check
         if uniqueDates.count == 1 {
             uniqueDates.append(now.addingTimeInterval(15 * 60))
         }
@@ -97,28 +99,30 @@ struct LockScreenScheduleProvider: TimelineProvider {
     }
 
     private func makeEntry(at instant: Date, blocks: [WidgetScheduleBlock]) -> LockScreenScheduleEntry {
-        // Exact Date comparisons only (never fragile day-key string filters)
+        // Exact Date comparisons only; sort overlapping active blocks by endDate ascending (soonest-ending first)
         let valid = blocks.filter { !$0.isCompleted && $0.endDate > instant }
-        let ongoing = valid.filter { $0.startDate <= instant && instant < $0.endDate }
-        let active = ongoing.first(where: \.isWorkSession) ?? ongoing.first
-        let upcoming = valid.filter { $0.startDate > instant }
+        let activeNow = valid
+            .filter { $0.startDate <= instant && instant < $0.endDate }
+            .sorted { lhs, rhs in
+                if lhs.endDate != rhs.endDate { return lhs.endDate < rhs.endDate }
+                return lhs.startDate < rhs.startDate
+            }
+        let activeIDs = Set(activeNow.map(\.id))
+        let upcoming = valid.filter { $0.startDate > instant && !activeIDs.contains($0.id) }
 
-        if let active {
-            let next = upcoming.first(where: { $0.id != active.id })
+        if !activeNow.isEmpty {
             return LockScreenScheduleEntry(
                 date: instant,
-                currentBlock: active,
-                nextBlock: next,
+                activeBlocks: activeNow,
+                nextBlock: upcoming.first,
                 followingBlock: nil
             )
         } else {
-            let firstUp = upcoming.first
-            let secondUp = upcoming.dropFirst().first
             return LockScreenScheduleEntry(
                 date: instant,
-                currentBlock: nil,
-                nextBlock: firstUp,
-                followingBlock: secondUp
+                activeBlocks: [],
+                nextBlock: upcoming.first,
+                followingBlock: upcoming.dropFirst().first
             )
         }
     }
@@ -140,27 +144,45 @@ struct LockScreenScheduleWidgetView: View {
         "\(hhmm(block.startDate))–\(hhmm(block.endDate))"
     }
 
+    @ViewBuilder
+    private func activeRow(_ block: WidgetScheduleBlock, isPrimary: Bool, extraCount: Int = 0) -> some View {
+        HStack(spacing: 3) {
+            Text(block.isWorkSession ? "⚡ \(block.title)" : block.title)
+                .font(.system(size: isPrimary ? 12.5 : 11.5, weight: isPrimary ? .bold : .semibold, design: .rounded))
+                .foregroundStyle(isPrimary ? .primary : .secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(0)
+
+            Text("· \(windowRange(block))")
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+
+            if extraCount > 0 {
+                Text("+\(extraCount)")
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2.5) {
-            if let current = entry.currentBlock {
-                // Row 1: Active Regular (`[title] · 06:15–07:00`) or Active Work (`⚡ [title] · 13:30–14:30`)
-                HStack(spacing: 3) {
-                    Text(current.isWorkSession ? "⚡ \(current.title)" : current.title)
-                        .font(.system(size: 13, weight: .bold, design: .rounded))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(0)
+            if entry.activeBlocks.count >= 2 {
+                // Dual-row overlapping active tasks: Row 1 = soonest-ending, Row 2 = longer outer block (+N if 3+)
+                activeRow(entry.activeBlocks[0], isPrimary: true)
+                activeRow(entry.activeBlocks[1], isPrimary: false, extraCount: max(0, entry.activeBlocks.count - 2))
+            } else if let current = entry.activeBlocks.first {
+                // Single active block: Row 1 = active task + window, Row 2 = Next: [title] · [HH:mm]
+                activeRow(current, isPrimary: true)
 
-                    Text("· \(windowRange(current))")
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .layoutPriority(1)
-                }
-
-                // Row 2: Untruncated `Next: [nextTitle] · [HH:mm]`
                 if let next = entry.nextBlock {
                     HStack(spacing: 3) {
                         Text("Next: \(next.title)")
@@ -185,7 +207,7 @@ struct LockScreenScheduleWidgetView: View {
                         .lineLimit(1)
                 }
             } else if let next = entry.nextBlock {
-                // Between tasks: Row 1 = `Next: [nextTitle]`, Row 2 = `07:00–07:30`, Row 3 (optional) = `Then: [title] · [HH:mm]`
+                // Between tasks
                 Text(next.isWorkSession ? "Next: ⚡ \(next.title)" : "Next: \(next.title)")
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                     .lineLimit(1)
@@ -237,7 +259,7 @@ struct LockScreenScheduleWidget: Widget {
             LockScreenScheduleWidgetView(entry: entry)
         }
         .configurationDisplayName("Up Next Schedule")
-        .description("Zero-touch Lock Screen schedule flipping cleanly at each block's exact start time.")
+        .description("Zero-touch Lock Screen schedule flipping cleanly between single and overlapping blocks.")
         .supportedFamilies([.accessoryRectangular])
     }
 }

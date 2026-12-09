@@ -79,6 +79,13 @@ private final class PiPPlaybackStateBox: @unchecked Sendable {
 final class FocusPiPManager: NSObject, ObservableObject {
     static let shared = FocusPiPManager()
 
+    struct SecondaryPillTimer: Equatable {
+        var elapsedMinutes: Int
+        var totalMinutes: Int
+        var progressFraction: Double
+        var isActiveDeepWork: Bool
+    }
+
     struct PillSnapshot: Equatable {
         var elapsedMinutes: Int
         var totalMinutes: Int
@@ -88,12 +95,14 @@ final class FocusPiPManager: NSObject, ObservableObject {
         var fixedIntervalMinutesUntilNextPhoto: Int?
         /// Non-nil when a Photo-Proof check-in countdown (`30..0`) is actively alerting.
         var activePhotoCountdownSeconds: Int?
+        /// Non-nil when 2+ Work sessions are running concurrently (renders dual side-by-side pill!).
+        var secondaryTimer: SecondaryPillTimer? = nil
     }
 
     @Published private(set) var isPiPArmed: Bool = false
     @Published private(set) var isPiPActive: Bool = false
 
-    private let frameSize = CGSize(width: 640, height: 144)
+    private let frameSize = CGSize(width: 600, height: 120)
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var pipController: AVPictureInPictureController?
     private var silentMixPlayer: AVAudioPlayer?
@@ -334,6 +343,8 @@ final class FocusPiPManager: NSObject, ObservableObject {
 
         if let countdownSecs = snapshot.activePhotoCountdownSeconds {
             drawRedPhotoAlertPill(in: ctx, rect: rect, countdownSeconds: max(0, countdownSecs), tick: tick)
+        } else if let secondary = snapshot.secondaryTimer {
+            drawDualNormalPill(in: ctx, rect: rect, primary: snapshot, secondary: secondary)
         } else {
             drawMinimalNormalPill(in: ctx, rect: rect, snapshot: snapshot)
         }
@@ -341,31 +352,132 @@ final class FocusPiPManager: NSObject, ObservableObject {
         return buffer
     }
 
+    private func drawDualNormalPill(
+        in ctx: CGContext,
+        rect: CGRect,
+        primary: PillSnapshot,
+        secondary: SecondaryPillTimer
+    ) {
+        let width = rect.width
+        let height = rect.height
+        let halfW = width * 0.5
+
+        // 1. Solid Opaque Dark Obsidian (#13151F)
+        ctx.setFillColor(UIColor(red: 19.0 / 255.0, green: 21.0 / 255.0, blue: 31.0 / 255.0, alpha: 1.0).cgColor)
+        ctx.fill(rect)
+
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.11).cgColor)
+        ctx.setLineWidth(2.0)
+        ctx.stroke(rect.insetBy(dx: 1.0, dy: 1.0))
+
+        // Subtle center vertical hairline divider (rgba(255,255,255,0.18))
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.18).cgColor)
+        ctx.setLineWidth(2.0)
+        ctx.move(to: CGPoint(x: halfW, y: 18))
+        ctx.addLine(to: CGPoint(x: halfW, y: height - 18))
+        ctx.strokePath()
+
+        UIGraphicsPushContext(ctx)
+        defer { UIGraphicsPopContext() }
+
+        drawDualHalf(
+            in: ctx,
+            xOrigin: 0,
+            halfWidth: halfW,
+            height: height,
+            elapsedMinutes: primary.elapsedMinutes,
+            totalMinutes: primary.totalMinutes,
+            progress: primary.progressFraction,
+            isActive: primary.isActiveDeepWork
+        )
+        drawDualHalf(
+            in: ctx,
+            xOrigin: halfW,
+            halfWidth: halfW,
+            height: height,
+            elapsedMinutes: secondary.elapsedMinutes,
+            totalMinutes: secondary.totalMinutes,
+            progress: secondary.progressFraction,
+            isActive: secondary.isActiveDeepWork
+        )
+    }
+
+    private func drawDualHalf(
+        in ctx: CGContext,
+        xOrigin: CGFloat,
+        halfWidth: CGFloat,
+        height: CGFloat,
+        elapsedMinutes: Int,
+        totalMinutes: Int,
+        progress: Double,
+        isActive: Bool
+    ) {
+        let tint = isActive
+            ? UIColor(red: 52.0 / 255.0, green: 211.0 / 255.0, blue: 153.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 0.95)
+
+        // Status dot on left of half
+        let dotR: CGFloat = 10.0
+        let dotCenter = CGPoint(x: xOrigin + 34.0, y: height * 0.46)
+        ctx.setFillColor(tint.cgColor)
+        ctx.fillEllipse(in: CGRect(x: dotCenter.x - dotR, y: dotCenter.y - dotR, width: dotR * 2, height: dotR * 2))
+
+        // Pure numbers (`62/180`) — ZERO words!
+        let text = "\(max(0, elapsedMinutes))/\(max(1, totalMinutes))"
+        let fontSize: CGFloat = text.count >= 6 ? 40 : 44
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        style.lineBreakMode = .byClipping
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold),
+            .foregroundColor: UIColor.white,
+            .paragraphStyle: style
+        ]
+        text.draw(
+            in: CGRect(x: xOrigin + 52, y: (height - fontSize - 16) * 0.5, width: halfWidth - 74, height: fontSize + 12),
+            withAttributes: attrs
+        )
+
+        // Mini bottom progress bar for this half
+        let barH: CGFloat = 4.0
+        let barY = height - barH - 9.0
+        let barX = xOrigin + 20.0
+        let barW = halfWidth - 40.0
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: barX, y: barY, width: barW, height: barH), cornerRadius: 2).cgPath)
+        ctx.setFillColor(UIColor.white.withAlphaComponent(0.12).cgColor)
+        ctx.fillPath()
+
+        let fillW = max(6.0, barW * CGFloat(max(0.0, min(1.0, progress))))
+        ctx.addPath(UIBezierPath(roundedRect: CGRect(x: barX, y: barY, width: fillW, height: barH), cornerRadius: 2).cgPath)
+        ctx.setFillColor(tint.cgColor)
+        ctx.fillPath()
+    }
+
     private func drawMinimalNormalPill(in ctx: CGContext, rect: CGRect, snapshot: PillSnapshot) {
         let width = rect.width
         let height = rect.height
 
-        // 1. Solid Opaque Deep Midnight Obsidian (#09090D)
-        ctx.setFillColor(UIColor(red: 9.0 / 255.0, green: 9.0 / 255.0, blue: 13.0 / 255.0, alpha: 1.0).cgColor)
+        // 1. Solid Opaque Dark Obsidian (#13151F)
+        ctx.setFillColor(UIColor(red: 19.0 / 255.0, green: 21.0 / 255.0, blue: 31.0 / 255.0, alpha: 1.0).cgColor)
         ctx.fill(rect)
 
-        // Subtle inner hairline border (rgba(255,255,255,0.09))
-        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.09).cgColor)
+        // Subtle inner hairline border (rgba(255,255,255,0.11))
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.11).cgColor)
         ctx.setLineWidth(2.0)
         ctx.stroke(rect.insetBy(dx: 1.0, dy: 1.0))
 
-        // 2. Left: Crisp Vector Timer/Clock Icon (Emerald #34D399 active / Amber #F59E0B paused)
+        // 2. Left: Crisp Status Dot (Emerald #34D399 active / Amber #F59E0B paused)
         let iconColor = snapshot.isActiveDeepWork
             ? UIColor(red: 52.0 / 255.0, green: 211.0 / 255.0, blue: 153.0 / 255.0, alpha: 1.0)
-            : UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 0.78)
+            : UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 0.90)
 
-        let iconCenter = CGPoint(x: 68, y: height * 0.48)
-        let clockRadius: CGFloat = 27
+        let iconCenter = CGPoint(x: 56, y: height * 0.46)
+        let dotRadius: CGFloat = 14
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         if let glow = CGGradient(
             colorsSpace: colorSpace,
-            colors: [iconColor.withAlphaComponent(0.30).cgColor, iconColor.withAlphaComponent(0.0).cgColor] as CFArray,
+            colors: [iconColor.withAlphaComponent(0.32).cgColor, iconColor.withAlphaComponent(0.0).cgColor] as CFArray,
             locations: [0.0, 1.0]
         ) {
             ctx.drawRadialGradient(
@@ -373,45 +485,17 @@ final class FocusPiPManager: NSObject, ObservableObject {
                 startCenter: iconCenter,
                 startRadius: 4,
                 endCenter: iconCenter,
-                endRadius: 54,
+                endRadius: 40,
                 options: []
             )
         }
-
-        ctx.saveGState()
-        ctx.setStrokeColor(iconColor.cgColor)
-        ctx.setLineWidth(5.5)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-
-        ctx.strokeEllipse(in: CGRect(
-            x: iconCenter.x - clockRadius,
-            y: iconCenter.y - clockRadius,
-            width: clockRadius * 2,
-            height: clockRadius * 2
+        ctx.setFillColor(iconColor.cgColor)
+        ctx.fillEllipse(in: CGRect(
+            x: iconCenter.x - dotRadius,
+            y: iconCenter.y - dotRadius,
+            width: dotRadius * 2,
+            height: dotRadius * 2
         ))
-        ctx.move(to: CGPoint(x: iconCenter.x - 10, y: iconCenter.y - clockRadius - 9))
-        ctx.addLine(to: CGPoint(x: iconCenter.x + 10, y: iconCenter.y - clockRadius - 9))
-        ctx.strokePath()
-        ctx.move(to: CGPoint(x: iconCenter.x, y: iconCenter.y - clockRadius - 9))
-        ctx.addLine(to: CGPoint(x: iconCenter.x, y: iconCenter.y - clockRadius))
-        ctx.strokePath()
-
-        if snapshot.isActiveDeepWork {
-            ctx.move(to: iconCenter)
-            ctx.addLine(to: CGPoint(x: iconCenter.x, y: iconCenter.y - 14))
-            ctx.strokePath()
-            ctx.move(to: iconCenter)
-            ctx.addLine(to: CGPoint(x: iconCenter.x + 11, y: iconCenter.y - 5))
-            ctx.strokePath()
-        } else {
-            ctx.move(to: CGPoint(x: iconCenter.x - 7, y: iconCenter.y - 10))
-            ctx.addLine(to: CGPoint(x: iconCenter.x - 7, y: iconCenter.y + 10))
-            ctx.move(to: CGPoint(x: iconCenter.x + 7, y: iconCenter.y - 10))
-            ctx.addLine(to: CGPoint(x: iconCenter.x + 7, y: iconCenter.y + 10))
-            ctx.strokePath()
-        }
-        ctx.restoreGState()
 
         // 3. Never expose upcoming random photo check-in times in the PiP pill
         UIGraphicsPushContext(ctx)
@@ -419,7 +503,7 @@ final class FocusPiPManager: NSObject, ObservableObject {
 
         // 4. Right: Pure Bold White Monospaced Numbers ONLY (`12 / 45`) — ZERO words!
         let numbersText = "\(max(0, snapshot.elapsedMinutes)) / \(max(1, snapshot.totalMinutes))"
-        let numFontSize: CGFloat = numbersText.count >= 8 ? 50 : 58
+        let numFontSize: CGFloat = numbersText.count >= 8 ? 46 : 52
         let numStyle = NSMutableParagraphStyle()
         numStyle.alignment = .right
         numStyle.lineBreakMode = .byClipping
@@ -428,7 +512,7 @@ final class FocusPiPManager: NSObject, ObservableObject {
             .foregroundColor: UIColor.white,
             .paragraphStyle: numStyle
         ]
-        numbersText.draw(in: CGRect(x: 260, y: (height - numFontSize - 14) * 0.5, width: width - 294, height: numFontSize + 14), withAttributes: numAttr)
+        numbersText.draw(in: CGRect(x: 160, y: (height - numFontSize - 14) * 0.5, width: width - 194, height: numFontSize + 14), withAttributes: numAttr)
 
         // 5. Bottom Edge: Clean 4px Subtle Progress Hairline (0% -> 100%)
         let barHeight: CGFloat = 4.0
@@ -443,11 +527,8 @@ final class FocusPiPManager: NSObject, ObservableObject {
         let clampedProgress = max(0.0, min(1.0, snapshot.progressFraction))
         let fillW = max(8.0, barMaxW * CGFloat(clampedProgress))
         let fillRect = CGRect(x: barX, y: barY, width: fillW, height: barHeight)
-        let barTint = snapshot.isActiveDeepWork
-            ? UIColor(red: 52.0 / 255.0, green: 211.0 / 255.0, blue: 153.0 / 255.0, alpha: 1.0)
-            : UIColor(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0, alpha: 0.90)
         ctx.addPath(UIBezierPath(roundedRect: fillRect, cornerRadius: 2).cgPath)
-        ctx.setFillColor(barTint.cgColor)
+        ctx.setFillColor(iconColor.cgColor)
         ctx.fillPath()
     }
 

@@ -40,6 +40,32 @@ struct StartWakeChallengeIntent: LiveActivityIntent {
         return .result()
     }
 }
+
+@available(iOS 26.0, *)
+struct StartWorkSessionIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Start Work"
+    static var description = IntentDescription("Opens DailyOS straight into the scheduled Work session.")
+    static var openAppWhenRun: Bool = true
+
+    @Parameter(title: "Task ID")
+    var taskID: String
+
+    init(taskID: String) {
+        self.taskID = taskID
+    }
+
+    init() {
+        self.taskID = ""
+    }
+
+    func perform() async throws -> some IntentResult {
+        let targetID = taskID.trimmingCharacters(in: .whitespacesAndNewlines)
+        await MainActor.run {
+            FocusAutoSessionEngine.shared.handleWorkAlarmKitLaunch(taskID: targetID)
+        }
+        return .result()
+    }
+}
 #endif
 
 // MARK: - Single Shared Weekday Conversion Helper (AlarmKit + UNCalendarNotificationTrigger + AlarmEngine)
@@ -299,69 +325,95 @@ final class AlarmKitBridge {
         #endif
     }
 
-    // MARK: - Work Task Escalation Reconciliation (Strict 5-Guardrail Daytime Policy)
+    // MARK: - Work Task Escalation Reconciliation (Multi-Task Concurrent, Strictly Scoped Per taskKey)
 
     func reconcileWorkEscalation(soonestTask: WorkAlarmSpec?, enabledMorningAlarmIDs: Set<UUID>) async {
+        await reconcileWorkEscalations(
+            tasks: soonestTask.map { [$0] } ?? [],
+            enabledMorningAlarmIDs: enabledMorningAlarmIDs
+        )
+    }
+
+    /// Reconciles daytime Work `AlarmKit` alerts across ALL qualifying imminent un-started Work tasks today
+    /// (supports overlapping Work sessions!), cancelling any stale/orphaned Work daemon IDs first.
+    func reconcileWorkEscalations(tasks: [WorkAlarmSpec], enabledMorningAlarmIDs: Set<UUID>) async {
         #if canImport(AlarmKit)
         if #available(iOS 26.0, *) {
             let manager = AlarmManager.shared
+            let now = Date()
+            let cal = Calendar.current
 
-            // 1. ALWAYS cancel all previously stored Work-task AlarmKit UUIDs + any orphaned daemon alarm not belonging to an enabled morning alarm!
-            let previousWorkIDs = Set(storedWorkIDMap.values)
+            // Filter strictly by ALL 5 Work-AlarmKit preconditions
+            let qualifying = tasks.filter { spec in
+                spec.isWorkSession
+                && !spec.isCompleted
+                && !spec.wasStarted
+                && spec.fireDate > now.addingTimeInterval(10.0)
+                && spec.fireDate < spec.endDate
+                && cal.isDateInToday(spec.startDate)
+                && cal.isDateInToday(spec.fireDate)
+            }
+            let qualifyingByKey = Dictionary(uniqueKeysWithValues: qualifying.map { ($0.taskID, $0) })
+
+            // 1. Cancel stale/orphaned Work daemon IDs + any daemon ID not belonging to an enabled morning alarm or valid qualifying Work task
+            var existingMap = storedWorkIDMap
+            var toCancel = Set<UUID>()
+            for (oldKey, oldUUID) in existingMap where qualifyingByKey[oldKey] == nil {
+                toCancel.insert(oldUUID)
+                existingMap.removeValue(forKey: oldKey)
+            }
+            let keptWorkUUIDs = Set(existingMap.values)
             let daemonAlarms = (try? manager.alarms) ?? []
-            var toCancel = previousWorkIDs
             for sysAlarm in daemonAlarms {
-                if !enabledMorningAlarmIDs.contains(sysAlarm.id) {
+                if !enabledMorningAlarmIDs.contains(sysAlarm.id) && !keptWorkUUIDs.contains(sysAlarm.id) {
                     toCancel.insert(sysAlarm.id)
                 }
             }
-            for oldID in toCancel {
-                try? manager.cancel(id: oldID)
+            for staleID in toCancel {
+                try? manager.cancel(id: staleID)
             }
-            storedWorkIDMap = [:]
 
-            // 2. Enforce ALL 5 strict preconditions before scheduling a single daytime Work AlarmKit escalation
-            guard let spec = soonestTask else { return }
-            let now = Date()
-            let cal = Calendar.current
-            guard spec.isWorkSession,
-                  !spec.isCompleted,
-                  !spec.wasStarted,
-                  spec.fireDate > now.addingTimeInterval(10.0),
-                  spec.fireDate < spec.endDate,
-                  cal.isDateInToday(spec.startDate),
-                  cal.isDateInToday(spec.fireDate),
-                  manager.authorizationState == .authorized else {
+            guard manager.authorizationState == .authorized else {
+                storedWorkIDMap = [:]
                 return
             }
 
-            let newUUID = UUID()
-            // Persist BEFORE scheduling so even an abrupt termination can never orphan this UUID
-            storedWorkIDMap = [spec.taskID: newUUID]
+            // 2. Schedule or refresh each qualifying Work task with its own scoped UUID & StartWorkSessionIntent
+            var updatedMap: [String: UUID] = [:]
+            for spec in qualifying.prefix(4) {
+                if let priorUUID = existingMap[spec.taskID] {
+                    try? manager.cancel(id: priorUUID)
+                }
+                let newUUID = UUID()
+                updatedMap[spec.taskID] = newUUID
+                storedWorkIDMap = updatedMap
 
-            let alert = AlarmPresentation.Alert(
-                title: LocalizedStringResource(stringLiteral: spec.title),
-                stopButton: AlarmButton(text: "Start", textColor: .white, systemImageName: "play.fill")
-            )
-            let attributes = AlarmAttributes(
-                presentation: AlarmPresentation(alert: alert),
-                metadata: DailyOSAlarmMetadata(),
-                tintColor: .indigo
-            )
-            let config = AlarmManager.AlarmConfiguration(
-                countdownDuration: nil,
-                schedule: .fixed(spec.fireDate),
-                attributes: attributes,
-                sound: .default
-            )
-            do {
-                _ = try await manager.schedule(id: newUUID, configuration: config)
-            } catch {
-                var map = storedWorkIDMap
-                map.removeValue(forKey: spec.taskID)
-                storedWorkIDMap = map
-                print("[AlarmKitBridge] Work escalation schedule notice: \(error.localizedDescription)")
+                let alert = AlarmPresentation.Alert(
+                    title: LocalizedStringResource(stringLiteral: spec.title),
+                    stopButton: AlarmButton(text: "Start Work", textColor: .white, systemImageName: "play.fill")
+                )
+                let attributes = AlarmAttributes(
+                    presentation: AlarmPresentation(alert: alert),
+                    metadata: DailyOSAlarmMetadata(),
+                    tintColor: .indigo
+                )
+                let config = AlarmManager.AlarmConfiguration(
+                    countdownDuration: nil,
+                    schedule: .fixed(spec.fireDate),
+                    attributes: attributes,
+                    stopIntent: StartWorkSessionIntent(taskID: spec.taskID),
+                    secondaryIntent: nil,
+                    sound: .default
+                )
+                do {
+                    _ = try await manager.schedule(id: newUUID, configuration: config)
+                } catch {
+                    updatedMap.removeValue(forKey: spec.taskID)
+                    storedWorkIDMap = updatedMap
+                    print("[AlarmKitBridge] Work escalation schedule notice: \(error.localizedDescription)")
+                }
             }
+            storedWorkIDMap = updatedMap
         }
         #endif
     }

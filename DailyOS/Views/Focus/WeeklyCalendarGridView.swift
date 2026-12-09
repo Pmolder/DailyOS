@@ -272,10 +272,86 @@ struct WeeklyCalendarGridView: View {
 
     // MARK: - Single Day Column With Hour Gridlines, Empty Slot Taps, Current-Time Line & Proportional Blocks
 
+    private struct OverlapPositionedEvent: Identifiable {
+        enum Kind {
+            case task(FocusTaskItem)
+            case block(FocusBlockDisplayItem)
+        }
+        let id: String
+        let kind: Kind
+        let startDate: Date
+        let endDate: Date
+        var columnIndex: Int = 0
+        var totalColumns: Int = 1
+    }
+
+    /// Computes side-by-side overlap columns (`columnIndex`, `totalColumns`) so overlapping tasks render
+    /// cleanly beside each other instead of stacking on top of one another.
+    private func computeOverlapLayout(
+        dayTasks: [FocusTaskItem],
+        dayBlocks: [FocusBlockDisplayItem]
+    ) -> [OverlapPositionedEvent] {
+        var items: [OverlapPositionedEvent] = []
+        for task in dayTasks {
+            guard let start = task.startTime else { continue }
+            let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
+            items.append(OverlapPositionedEvent(id: "t_\(task.id.uuidString)", kind: .task(task), startDate: start, endDate: end))
+        }
+        for block in dayBlocks {
+            items.append(OverlapPositionedEvent(id: "b_\(block.id)", kind: .block(block), startDate: block.startDate, endDate: block.endDate))
+        }
+        items.sort { lhs, rhs in
+            if lhs.startDate != rhs.startDate { return lhs.startDate < rhs.startDate }
+            return lhs.endDate > rhs.endDate
+        }
+
+        // Partition into connected overlapping clusters, then greedily assign lanes per cluster
+        var result: [OverlapPositionedEvent] = []
+        var cluster: [OverlapPositionedEvent] = []
+        var clusterMaxEnd: Date = .distantPast
+
+        func flushCluster() {
+            guard !cluster.isEmpty else { return }
+            var laneEndDates: [Date] = []
+            for idx in cluster.indices {
+                let item = cluster[idx]
+                if let freeLane = laneEndDates.firstIndex(where: { $0 <= item.startDate }) {
+                    cluster[idx].columnIndex = freeLane
+                    laneEndDates[freeLane] = item.endDate
+                } else {
+                    cluster[idx].columnIndex = laneEndDates.count
+                    laneEndDates.append(item.endDate)
+                }
+            }
+            let totalCols = max(1, laneEndDates.count)
+            for idx in cluster.indices {
+                cluster[idx].totalColumns = totalCols
+            }
+            result.append(contentsOf: cluster)
+            cluster.removeAll(keepingCapacity: true)
+            clusterMaxEnd = .distantPast
+        }
+
+        for item in items {
+            if cluster.isEmpty {
+                cluster.append(item)
+                clusterMaxEnd = item.endDate
+            } else if item.startDate < clusterMaxEnd {
+                cluster.append(item)
+                if item.endDate > clusterMaxEnd { clusterMaxEnd = item.endDate }
+            } else {
+                flushCluster()
+                cluster.append(item)
+                clusterMaxEnd = item.endDate
+            }
+        }
+        flushCluster()
+        return result
+    }
+
     private func dayColumn(for day: Date) -> some View {
         let _ = calendarCompletions.revision
         let _ = calendarWorkMode.revision
-        let _ = sessionEngine.remainingSeconds
         let isToday = cal.isDateInToday(day)
         let dayKey = HabitItem.dateKey(for: day)
         let dayTasks = allTasks.filter { $0.dayKey == dayKey && $0.startTime != nil }
@@ -285,6 +361,7 @@ struct WeeklyCalendarGridView: View {
             if let rID = b.remoteEventID, linkedIDs.contains(rID) { return false }
             return true
         }
+        let positionedEvents = computeOverlapLayout(dayTasks: dayTasks, dayBlocks: dayBlocks)
 
         return ZStack(alignment: .topLeading) {
             // Interactive Hour Slots + Subtle 1pt Gridlines
@@ -311,27 +388,32 @@ struct WeeklyCalendarGridView: View {
                 }
             }
 
-            // Proportional Manual FocusTaskItem Cards
-            ForEach(dayTasks) { task in
-                if let start = task.startTime {
-                    let end = start.addingTimeInterval(TimeInterval(max(5, task.durationMinutes) * 60))
-                    let layout = blockFrame(start: start, end: end)
+            // Proportional Side-by-Side Overlap-Aware Cards (Manual + Calendar)
+            ForEach(positionedEvents) { positioned in
+                let layout = blockFrame(start: positioned.startDate, end: positioned.endDate)
+                let gap: CGFloat = 2
+                let availableW = max(28, columnWidth - 4 - gap * CGFloat(max(0, positioned.totalColumns - 1)))
+                let laneW = max(24, availableW / CGFloat(max(1, positioned.totalColumns)))
+                let laneX = 2 + CGFloat(positioned.columnIndex) * (laneW + gap)
+
+                switch positioned.kind {
+                case .task(let task):
                     let now = Date()
-                    let isMissedWork = task.isWorkSession && !task.isCompleted && end <= now && !task.wasStarted && task.workedMinutes == 0
-                    let isDoneWork = task.isWorkSession && (task.isCompleted || (end <= now && (task.wasStarted || task.workedMinutes > 0)))
+                    let isMissedWork = task.isWorkSession && !task.isCompleted && positioned.endDate <= now && !task.wasStarted && task.workedMinutes == 0
+                    let isDoneWork = task.isWorkSession && (task.isCompleted || (positioned.endDate <= now && (task.wasStarted || task.workedMinutes > 0)))
 
                     gridEventCard(
                         title: task.title,
-                        startDate: start,
-                        endDate: end,
+                        startDate: positioned.startDate,
+                        endDate: positioned.endDate,
                         isWork: task.isWorkSession,
                         isDone: isDoneWork || task.isCompleted,
                         isMissedWork: isMissedWork,
                         workedMinutes: task.workedMinutes,
                         height: layout.height
                     )
-                    .frame(width: max(40, columnWidth - 4), height: layout.height)
-                    .offset(x: 2, y: layout.yOffset)
+                    .frame(width: laneW, height: layout.height)
+                    .offset(x: laneX, y: layout.yOffset)
                     .onTapGesture {
                         if isMissedWork {
                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -342,30 +424,27 @@ struct WeeklyCalendarGridView: View {
                             onTapTask(task)
                         }
                     }
+
+                case .block(let block):
+                    let isWork = calendarWorkMode.isWorkSession(block)
+                    let isDone = calendarCompletions.isCompleted(block)
+                    let workedMins = calendarCompletions.workedMinutes(for: block)
+                    let started = calendarCompletions.wasStarted(block)
+                    let isMissedWork = isWork && !isDone && block.endDate <= Date() && !started && workedMins == 0
+
+                    gridEventCard(
+                        title: block.title,
+                        startDate: block.startDate,
+                        endDate: block.endDate,
+                        isWork: isWork,
+                        isDone: isDone,
+                        isMissedWork: isMissedWork,
+                        workedMinutes: workedMins,
+                        height: layout.height
+                    )
+                    .frame(width: laneW, height: layout.height)
+                    .offset(x: laneX, y: layout.yOffset)
                 }
-            }
-
-            // Proportional Selected Google / Apple Calendar Blocks
-            ForEach(dayBlocks) { block in
-                let layout = blockFrame(start: block.startDate, end: block.endDate)
-                let isWork = calendarWorkMode.isWorkSession(block)
-                let isDone = calendarCompletions.isCompleted(block)
-                let workedMins = calendarCompletions.workedMinutes(for: block)
-                let started = calendarCompletions.wasStarted(block)
-                let isMissedWork = isWork && !isDone && block.endDate <= Date() && !started && workedMins == 0
-
-                gridEventCard(
-                    title: block.title,
-                    startDate: block.startDate,
-                    endDate: block.endDate,
-                    isWork: isWork,
-                    isDone: isDone,
-                    isMissedWork: isMissedWork,
-                    workedMinutes: workedMins,
-                    height: layout.height
-                )
-                .frame(width: max(40, columnWidth - 4), height: layout.height)
-                .offset(x: 2, y: layout.yOffset)
             }
 
             // Glowing Current-Time Indicator Line + Dot on Today's Column
