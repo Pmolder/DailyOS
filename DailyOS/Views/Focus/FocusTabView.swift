@@ -1136,8 +1136,8 @@ struct FocusTabView: View {
         sessionEngine.startAdHocSession(
             title: task.title,
             minutes: task.durationMinutes,
-            taskID: task.id.uuidString,
             requiresPhotoProof: task.isWorkSession && task.requiresPhotoProof,
+            taskID: task.id.uuidString,
             taskNotes: task.notes
         )
         sessionEngine.shouldPresentTimerSheet = true

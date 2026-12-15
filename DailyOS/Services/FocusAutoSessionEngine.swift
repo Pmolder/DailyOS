@@ -485,6 +485,14 @@ final class FocusAutoSessionEngine: ObservableObject {
         syncPiPForAllActiveSessions()
     }
 
+    func updateActiveSessionPhotoProof(taskID: String, enabled: Bool) {
+        syncPhotoProofSetting(for: taskID, enabled: enabled)
+    }
+
+    func updateActiveSessionPhotoProof(taskID: UUID, enabled: Bool) {
+        syncPhotoProofSetting(for: taskID.uuidString, enabled: enabled)
+    }
+
     func syncPhotoProofSetting(for taskID: String, enabled: Bool, taskNotes: String = "") {
         let effectiveEnabled = enabled && isScheduledTaskCurrentlyWorkSession(taskID: taskID)
         guard var session = activeSessions[taskID] else { return }
@@ -509,12 +517,13 @@ final class FocusAutoSessionEngine: ObservableObject {
         if effectiveEnabled {
             if session.hasUserStarted && !session.hasArmedPhotoProof {
                 session.hasArmedPhotoProof = true
+                let remainingMins = max(1, Int(ceil(session.endDate.timeIntervalSinceNow / 60.0)))
                 PhotoProofScheduler.shared.scheduleProofs(
                     taskID: session.taskKey,
                     taskTitle: session.title,
                     taskNotes: session.taskNotes,
-                    taskStart: session.startDate,
-                    durationMinutes: session.totalDurationMinutes,
+                    taskStart: Date(),
+                    durationMinutes: remainingMins,
                     isWorkSession: true,
                     triggerInitialImmediatelyIfNow: false
                 )
@@ -1003,6 +1012,10 @@ final class FocusAutoSessionEngine: ObservableObject {
         if startAudioRamp {
             AlarmAudioManager.shared.startTaskEscalationRamp()
         }
+    }
+
+    func startTaskFromEscalation(_ escalation: ActiveTaskEscalation) {
+        startFromEscalation(escalation)
     }
 
     func startFromEscalation(_ escalation: ActiveTaskEscalation) {

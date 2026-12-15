@@ -348,7 +348,8 @@ struct FocusTaskEditorSheet: View {
                                 let taskID = existingTask.id.uuidString
                                 PhotoProofScheduler.shared.cancelProofs(for: taskID)
                                 FocusNudgeScheduler.shared.acknowledgeAndClear(taskID: taskID)
-                                if FocusAutoSessionEngine.shared.activeSession?.id == taskID {
+                                if FocusAutoSessionEngine.shared.isSessionActive(taskKey: taskID) {
+                                    FocusAutoSessionEngine.shared.selectSession(taskKey: taskID)
                                     FocusAutoSessionEngine.shared.endCurrentSession(markDismissedIfScheduled: true)
                                 }
                                 modelContext.delete(existingTask)

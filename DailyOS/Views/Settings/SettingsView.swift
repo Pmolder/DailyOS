@@ -126,6 +126,13 @@ struct SettingsView: View {
 
                         // 7. Danger Zone (Two-Step Factory Reset)
                         dangerZoneCard
+
+                        // Visible Build & Feature Verification Tag
+                        Text("DailyOS v4.6.6 • Concurrent Tasks")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(DailyOSTheme.eyebrow.opacity(0.85))
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.top, 6)
                     }
                     .padding(.horizontal, 18)
                     .padding(.bottom, 120)
