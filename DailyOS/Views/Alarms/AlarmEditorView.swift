@@ -412,6 +412,7 @@ struct AlarmEditorView: View {
                                         }
                                         .buttonStyle(.plain)
                                         .disabled(isScheduling5sTest)
+                                        .accessibilityHint("Schedules a Test Alarm (5s) via native AlarmKit")
 
                                         Spacer(minLength: 4)
 
