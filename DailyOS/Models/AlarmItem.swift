@@ -268,6 +268,9 @@ final class AlarmItem {
     var stage3Enabled: Bool = true
     var stage3TimeLimitSeconds: Int = 120
     var stage3ChecklistItemsData: String = AlarmItem.defaultStage3ChecklistJSON
+    var secondaryMissionEnabled: Bool = false
+    var secondaryBarcodeValue: String? = nil
+    var secondaryBarcodeLabel: String? = nil
     var createdAt: Date
     var lastTriggeredMinuteKey: String
 
@@ -307,6 +310,9 @@ final class AlarmItem {
         stage3Enabled: Bool = true,
         stage3TimeLimitSeconds: Int = 120,
         stage3ChecklistItems: [String] = AlarmItem.defaultStage3ChecklistItems,
+        secondaryMissionEnabled: Bool = false,
+        secondaryBarcodeValue: String? = nil,
+        secondaryBarcodeLabel: String? = nil,
         createdAt: Date = Date(),
         lastTriggeredMinuteKey: String = ""
     ) {
@@ -336,6 +342,12 @@ final class AlarmItem {
         } else {
             self.stage3ChecklistItemsData = AlarmItem.defaultStage3ChecklistJSON
         }
+        let cleanedBarcode = secondaryBarcodeValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValidCode = !(cleanedBarcode ?? "").isEmpty
+        self.secondaryMissionEnabled = secondaryMissionEnabled && hasValidCode
+        self.secondaryBarcodeValue = hasValidCode ? cleanedBarcode : nil
+        let cleanedLabel = secondaryBarcodeLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.secondaryBarcodeLabel = (cleanedLabel ?? "").isEmpty ? nil : cleanedLabel
         self.createdAt = createdAt
         self.lastTriggeredMinuteKey = lastTriggeredMinuteKey
     }
@@ -469,17 +481,31 @@ final class AlarmItem {
         return "\(mins)m \(secs)s"
     }
 
+    var hasSecondaryBarcodeMission: Bool {
+        secondaryMissionEnabled && !(secondaryBarcodeValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+    }
+
+    var secondaryBarcodeDisplayName: String {
+        let trimmed = secondaryBarcodeLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "Target Barcode" : trimmed
+    }
+
     var missionSummary: String {
+        let primary: String
         switch missionType {
         case .random:
-            return "Daily Random"
+            primary = "Daily Random"
         case .squats:
-            return "\(repGoal) Squats"
+            primary = "\(repGoal) Squats"
         case .steps:
-            return "\(stepGoal) Steps • \(formattedStepsTimeLimit)"
+            primary = "\(stepGoal) Steps • \(formattedStepsTimeLimit)"
         case .qrBarcode:
-            return "QR Scan • \(qrGraceSeconds)s"
+            primary = "QR Scan • \(qrGraceSeconds)s"
         }
+        if hasSecondaryBarcodeMission {
+            return "\(primary) → Scan"
+        }
+        return primary
     }
 
     /// Computes the next Date at which this alarm should fire after `referenceDate` using ISO-8601 local calendar.

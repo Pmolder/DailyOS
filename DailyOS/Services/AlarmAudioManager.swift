@@ -70,6 +70,9 @@ final class AlarmAudioManager: ObservableObject {
 
     private var penaltyBaseProgress: Double = 0.0
     private var penaltyResumeDate: Date?
+    private var isBarcodeFullRampActive: Bool = false
+    private var barcodeFullRampStartDate: Date?
+    private var lastPlaybackWatchdogCheck: Date = .distantPast
 
     private var focusMonitorTimer: Timer?
     private var focusHapticTimer: Timer?
@@ -257,6 +260,9 @@ final class AlarmAudioManager: ObservableObject {
         isWakeSirenActive = true
         isSirenSilencedForChallenge = false
         isPenaltyBlastActive = false
+        isBarcodeFullRampActive = false
+        barcodeFullRampStartDate = nil
+        lastPlaybackWatchdogCheck = Date()
         wakeElapsedSeconds = 0
         wakePhaseIndex = 0
         savedRampProgress = 0.0
@@ -298,6 +304,34 @@ final class AlarmAudioManager: ObservableObject {
 
         if isSirenSilencedForChallenge {
             currentTargetVolumeFraction = 0.0
+            return
+        }
+
+        // 1-second playback watchdog: if AVCaptureSession or system audio momentarily paused playback, restart cleanly!
+        let now = Date()
+        if now.timeIntervalSince(lastPlaybackWatchdogCheck) >= 1.0 {
+            lastPlaybackWatchdogCheck = now
+            let fileRunning = wakeFilePlayer?.isPlaying ?? false
+            let synthRunning = synthAudioEngine?.isRunning ?? false
+            if !fileRunning && !synthRunning {
+                activateOverridePlaybackSession()
+                let gain = SystemVolumeController.logarithmicPlayerGain(
+                    normalizedProgress: max(0.05, currentTargetVolumeFraction),
+                    maxGain: 1.0
+                )
+                startWakeAudioSource(soundscape: activeSoundscape, initialGain: gain)
+            }
+        }
+
+        if isBarcodeFullRampActive {
+            if let rampStart = barcodeFullRampStartDate {
+                let elapsed = now.timeIntervalSince(rampStart)
+                let progress = min(1.0, max(0.0, elapsed / 25.0))
+                let targetVol = Float(progress)
+                currentTargetVolumeFraction = targetVol
+                applyWakePlayerGain(SystemVolumeController.logarithmicPlayerGain(normalizedProgress: max(0.03, targetVol), maxGain: 1.0))
+                escalationPhaseLabel = "BARCODE OVERDUE • \(Int(round(targetVol * 100)))%"
+            }
             return
         }
 
@@ -381,6 +415,8 @@ final class AlarmAudioManager: ObservableObject {
 
         isSirenSilencedForChallenge = true
         isPenaltyBlastActive = false
+        isBarcodeFullRampActive = false
+        barcodeFullRampStartDate = nil
         penaltyResumeDate = nil
         currentTargetVolumeFraction = 0.0
         escalationPhaseLabel = "CHALLENGE ACTIVE • ALARM SILENCED"
@@ -429,6 +465,37 @@ final class AlarmAudioManager: ObservableObject {
         }
     }
 
+    /// Resumes full 0% → 100% escalating wake audio (with 1-second playback watchdog) when the 20s barcode walk grace expires.
+    func startBarcodeTimeoutFullRamp() {
+        isWakeSirenActive = true
+        isSirenSilencedForChallenge = false
+        isPenaltyBlastActive = false
+        isBarcodeFullRampActive = true
+        barcodeFullRampStartDate = Date()
+        lastPlaybackWatchdogCheck = Date()
+        currentTargetVolumeFraction = 0.02
+        escalationPhaseLabel = "BARCODE OVERDUE • RAMPING 0% → 100%"
+
+        silentPlayer?.stop()
+        activateOverridePlaybackSession()
+        startWakeAudioSource(
+            soundscape: activeSoundscape,
+            initialGain: SystemVolumeController.logarithmicPlayerGain(normalizedProgress: 0.04, maxGain: 1.0)
+        )
+        volumeController.startRamp(from: 0.02, to: 1.00, duration: 25.0)
+        startWakeHapticLoop()
+
+        if wakeScheduleTimer == nil {
+            let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.tickWakeEscalation()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            wakeScheduleTimer = timer
+        }
+    }
+
     /// Convenience wrapper for legacy call sites (fresh 1% -> 50% ramp).
     func silenceWakeForChallenge() {
         _ = pauseChallengePenaltyAndSaveProgress()
@@ -462,6 +529,8 @@ final class AlarmAudioManager: ObservableObject {
         isWakeSirenActive = false
         isSirenSilencedForChallenge = false
         isPenaltyBlastActive = false
+        isBarcodeFullRampActive = false
+        barcodeFullRampStartDate = nil
         wakeElapsedSeconds = 0
         wakePhaseIndex = 0
         currentTargetVolumeFraction = 0.0

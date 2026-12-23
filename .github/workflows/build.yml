@@ -28,7 +28,7 @@ jobs:
         id: meta
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
-          VERSION="4.6.6"
+          VERSION="4.6.9"
           BUILD_NUM="${{ github.run_number }}"
           IPA_NAME="DailyOS-v${VERSION}-b${BUILD_NUM}-${SHORT_SHA}.ipa"
           ARTIFACT_NAME="DailyOS-v${VERSION}-b${BUILD_NUM}-${SHORT_SHA}"
@@ -109,7 +109,7 @@ jobs:
           fi
           echo "OK: DailyOS and DailyOSWidgets versions match (${APP_SHORT} b${APP_VER})"
 
-          echo "=== Verifying v4.6.6 Symbols in Mach-O Binary (UTF-8 & UTF-16LE, Case-Insensitive) ==="
+          echo "=== Verifying v4.6.9 Symbols in Mach-O Binary (UTF-8 & UTF-16LE, Case-Insensitive) ==="
           python3 - <<'EOF'
           from pathlib import Path
           import sys
@@ -145,6 +145,9 @@ jobs:
               "Switch to Regular",
               "Why are you finishing early?",
               "Queued Focus Alerts",
+              "DailyOS v4.6.9 • Pure AlarmKit",
+              "Test Alarm (5s)",
+              "Add Barcode Scan After Primary",
           ]
           forbidden = [
               "AI Camera Pushups",
@@ -159,7 +162,7 @@ jobs:
 
           for item in required:
               if not has_string(item):
-                  print(f"ERROR: Missing expected v4.6.6 string in binary: {item}")
+                  print(f"ERROR: Missing expected v4.6.9 string in binary: {item}")
                   sys.exit(1)
               print(f"OK (found): {item}")
 

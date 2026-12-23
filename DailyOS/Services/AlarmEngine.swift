@@ -26,6 +26,7 @@ final class AlarmEngine: ObservableObject {
     private var didBecomeActiveObserver: NSObjectProtocol?
     private var willResignActiveObserver: NSObjectProtocol?
     private var didEnterBackgroundObserver: NSObjectProtocol?
+    private var alarmKitHandoffObserver: NSObjectProtocol?
     private var guidedAccessRecheckWorkItem: DispatchWorkItem?
     private var activeRingingFireDayKey: String?
 
@@ -35,6 +36,7 @@ final class AlarmEngine: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         observeGuidedAccessStatus()
         observeAppLifecycle()
+        observeAlarmKitHandoff()
         startMonitoringClock()
     }
 
@@ -101,6 +103,19 @@ final class AlarmEngine: ObservableObject {
         }
     }
 
+    private func observeAlarmKitHandoff() {
+        alarmKitHandoffObserver = NotificationCenter.default.addObserver(
+            forName: .dailyOSAlarmKitHandoff,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let alarmID = (notification.userInfo?["alarmID"] as? String) ?? ""
+            Task { @MainActor [weak self] in
+                self?.handleAlarmKitHandoff(alarmID: alarmID)
+            }
+        }
+    }
+
     func refreshGuidedAccessStatus() {
         isGuidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
     }
@@ -108,7 +123,8 @@ final class AlarmEngine: ObservableObject {
     // MARK: - Per-Day Alarm Dismissal & AlarmKit Handoff Persistence
 
     nonisolated static let pendingAlarmKitTriggerIDKey = "pendingAlarmKitTriggerID"
-    nonisolated static let pendingAlarmKitTriggerDateKey = "pendingAlarmKitTriggerDate"
+    nonisolated static let pendingAlarmKitTriggerTimestampKey = "pendingAlarmKitTriggerTimestamp"
+    nonisolated static let pendingAlarmKitTriggerDateKey = "pendingAlarmKitTriggerTimestamp"
 
     static func dismissedStorageKey(alarmID: UUID, dayKey: String) -> String {
         "alarm_dismissed_\(alarmID.uuidString)_\(dayKey)"
@@ -129,35 +145,84 @@ final class AlarmEngine: ObservableObject {
 
     func clearPendingAlarmKitHandoff() {
         UserDefaults.standard.removeObject(forKey: Self.pendingAlarmKitTriggerIDKey)
-        UserDefaults.standard.removeObject(forKey: Self.pendingAlarmKitTriggerDateKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingAlarmKitTriggerTimestampKey)
+        UserDefaults.standard.removeObject(forKey: "pendingAlarmKitTriggerDate")
     }
 
-    /// Consumes a recent (< 5 min) timestamped morning AlarmKit handoff written by `StartWakeChallengeIntent`
-    /// and launches `AlarmRingingView` strictly for a valid, enabled, undismissed today alarm.
+    /// Consumes a recent (< 10 min) timestamped morning AlarmKit handoff written by `OpenMorningAlarmIntent`
+    /// and IMMEDIATELY launches the Solar-Orange `AlarmRingingView` (NEVER blocked by Guided Access races!).
+    /// Clears `pendingAlarmKitTriggerID` once `AlarmRingingView` is presented so it never double-opens.
     @discardableResult
     func consumePendingAlarmKitTriggerIfNeeded() -> Bool {
-        guard activeRingingAlarm == nil else { return false }
-        guard let idStr = UserDefaults.standard.string(forKey: Self.pendingAlarmKitTriggerIDKey),
+        guard activeRingingAlarm == nil else {
+            clearPendingAlarmKitHandoff()
+            return false
+        }
+        guard let idStr = UserDefaults.standard.string(forKey: Self.pendingAlarmKitTriggerIDKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
               !idStr.isEmpty else {
             return false
         }
-        let ts = UserDefaults.standard.double(forKey: Self.pendingAlarmKitTriggerDateKey)
+        var ts = UserDefaults.standard.double(forKey: Self.pendingAlarmKitTriggerTimestampKey)
+        if ts <= 0 {
+            ts = UserDefaults.standard.double(forKey: "pendingAlarmKitTriggerDate")
+        }
         let now = Date()
         let age = now.timeIntervalSince1970 - ts
-        // Expire stale handoff entries older than 5 minutes
-        guard ts > 0 && age >= -5 && age <= 300 else {
+        // Expire stale handoff entries older than 10 minutes (600s)
+        guard ts > 0 && age >= -10 && age <= 600 else {
             clearPendingAlarmKitHandoff()
             return false
         }
 
-        clearPendingAlarmKitHandoff()
+        // 1. 5-second Editor Test Alarm handoff (`editor_test:<uuid>`)
+        if idStr.hasPrefix(AlarmKitBridge.editorTestPrefix) {
+            let rawTestID = String(idStr.dropFirst(AlarmKitBridge.editorTestPrefix.count))
+            clearPendingAlarmKitHandoff()
+            let config = AlarmKitBridge.shared.consumeEditorTestConfig(testID: rawTestID)
+            let nowComps = ISOWeekCalendar.current.dateComponents([.hour, .minute], from: now)
+            let testAlarm = AlarmItem(
+                label: config?.label ?? "5s Test Alarm",
+                hour: nowComps.hour ?? 7,
+                minute: nowComps.minute ?? 0,
+                isEnabled: false,
+                repeatDays: [],
+                tone: .nuclearSiren,
+                soundID: config?.soundID ?? AlarmSoundscape.goldenHour.rawValue,
+                missionType: MissionType(rawValue: config?.missionTypeRaw ?? "") ?? .squats,
+                repGoal: config?.repGoal ?? 5,
+                stepGoal: config?.stepGoal ?? 50,
+                stepsTimeLimitSeconds: config?.stepsTimeLimitSeconds ?? 120,
+                qrGraceSeconds: config?.qrGraceSeconds ?? 45,
+                brainGameMode: BrainGameMode(rawValue: config?.brainGameModeRaw ?? "") ?? .random,
+                reflexThresholdMs: config?.reflexThresholdMs ?? WakeQRStorage.defaultReflexThresholdMs,
+                stage3Enabled: config?.stage3Enabled ?? true,
+                stage3TimeLimitSeconds: config?.stage3TimeLimitSeconds ?? 120,
+                stage3ChecklistItems: config?.stage3ChecklistItems ?? AlarmItem.defaultStage3ChecklistItems,
+                secondaryMissionEnabled: config?.secondaryMissionEnabled ?? false,
+                secondaryBarcodeValue: config?.secondaryBarcodeValue,
+                secondaryBarcodeLabel: config?.secondaryBarcodeLabel
+            )
+            triggerAlarm(testAlarm, forcePresent: true)
+            return true
+        }
 
-        guard let uuid = UUID(uuidString: idStr) else { return false }
+        // 2. Real Morning AlarmKit handoff (`<AlarmItem.id>`)
+        guard let uuid = UUID(uuidString: idStr) else {
+            clearPendingAlarmKitHandoff()
+            return false
+        }
         let alarms = SharedModelContainer.shared.fetchAlarms()
-        guard let matched = alarms.first(where: { $0.id == uuid }) else { return false }
+        guard let matched = alarms.first(where: { $0.id == uuid }) else {
+            // Do not clear if SwiftData store hasn't loaded alarms yet on cold launch; expire naturally if truly deleted
+            if !alarms.isEmpty {
+                clearPendingAlarmKitHandoff()
+            }
+            return false
+        }
 
-        // NEVER launch AlarmRingingView for a disabled alarm or an alarm not scheduled for today!
         guard matched.isEnabled else {
+            clearPendingAlarmKitHandoff()
             NotificationScheduler.shared.cancelAlarmBurstNotifications(for: matched.id)
             return false
         }
@@ -166,20 +231,23 @@ final class AlarmEngine: ObservableObject {
         if let recent = AlarmWeekdayMapper.mostRecentValidTriggerDate(for: matched, at: now),
            now.timeIntervalSince(recent) <= 900 {
             fireDate = recent
-        } else if AlarmWeekdayMapper.isAlarmScheduled(matched, on: now) {
-            fireDate = now
         } else {
-            return false
+            // Explicit native AlarmKit user tap ALWAYS launches AlarmRingingView (never silently dropped)
+            fireDate = now
         }
 
         let fireDayKey = HabitItem.dateKey(for: fireDate)
         guard !isAlarmDismissed(alarmID: matched.id, dayKey: fireDayKey) else {
+            clearPendingAlarmKitHandoff()
             NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: matched.id)
             return false
         }
 
         triggerAlarm(matched, forcePresent: true, fireDayKey: fireDayKey)
-        return true
+        if activeRingingAlarm != nil {
+            clearPendingAlarmKitHandoff()
+        }
+        return activeRingingAlarm != nil
     }
 
     // MARK: - Clock Monitoring & Synchronization (Zero Idle Overnight Audio or Timers)
@@ -286,12 +354,12 @@ final class AlarmEngine: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: recheck)
     }
 
-    /// Invoked directly by iOS 26 AlarmKit's `StartWakeChallengeIntent` when the user taps "Start Challenge".
-    func handleAlarmKitLaunch(alarmIDString: String) {
-        let trimmed = alarmIDString.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Invoked directly by iOS 26 AlarmKit's `OpenMorningAlarmIntent` (or `StartWakeChallengeIntent`).
+    func handleAlarmKitHandoff(alarmID: String) {
+        let trimmed = alarmID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             UserDefaults.standard.set(trimmed, forKey: Self.pendingAlarmKitTriggerIDKey)
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.pendingAlarmKitTriggerDateKey)
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.pendingAlarmKitTriggerTimestampKey)
         }
         guard activeRingingAlarm == nil else {
             clearPendingAlarmKitHandoff()
@@ -301,6 +369,11 @@ final class AlarmEngine: ObservableObject {
             return
         }
         checkForFiredUndismissedAlarm(triggeredByUserInteraction: true)
+    }
+
+    /// Backward-compatible alias for `handleAlarmKitHandoff`.
+    func handleAlarmKitLaunch(alarmIDString: String) {
+        handleAlarmKitHandoff(alarmID: alarmIDString)
     }
 
     private func evaluateAlarmsTick() {
@@ -418,13 +491,18 @@ final class AlarmEngine: ObservableObject {
         audioManager.startOrResumeChallengePenaltyRamp()
     }
 
+    func startBarcodeTimeoutFullRamp() {
+        audioManager.startBarcodeTimeoutFullRamp()
+    }
+
     /// Permanently stops all alarms, marks today's instance dismissed (so locking/reopening NEVER re-triggers it),
     /// auto-disables one-shot alarms (`repeatDays.isEmpty`) so they never ring again the next morning,
-    /// and clears today's delivered alerts while preserving repeating daily calendar triggers for tomorrow.
+    /// and verifies repeating alarms remain `.scheduled` in iOS AlarmKit for the next enabled day.
     func finalizeWakeAudioAndNotifications() {
         HabitMetricsEngine.markWakeCompletedToday()
         clearPendingAlarmKitHandoff()
-        if let current = activeRingingAlarm {
+        let completedAlarm = activeRingingAlarm
+        if let current = completedAlarm {
             if current.isEnabled {
                 let dayKey = activeRingingFireDayKey ?? HabitItem.dateKey(for: Date())
                 markAlarmDismissed(alarmID: current.id, dayKey: dayKey)
@@ -443,16 +521,20 @@ final class AlarmEngine: ObservableObject {
         audioManager.completeWakeMissionAndCelebrate()
         AlarmSuppressionState.shared.setMorningWakeActive(false)
         Task {
+            if let current = completedAlarm, current.isEnabled, !AlarmWeekdayMapper.calendarWeekdays(from: current.repeatDays).isEmpty {
+                await AlarmKitBridge.shared.stopMorningAlarmAndVerifyRepeat(for: current)
+            }
             await NotificationScheduler.shared.rescheduleAll()
         }
     }
 
     func dismissActiveAlarm() {
         clearPendingAlarmKitHandoff()
+        let completedAlarm = activeRingingAlarm
         if audioManager.isWakeSirenActive {
             finalizeWakeAudioAndNotifications()
         } else {
-            if let current = activeRingingAlarm, current.isEnabled {
+            if let current = completedAlarm, current.isEnabled {
                 let dayKey = activeRingingFireDayKey ?? HabitItem.dateKey(for: Date())
                 markAlarmDismissed(alarmID: current.id, dayKey: dayKey)
                 if AlarmWeekdayMapper.calendarWeekdays(from: current.repeatDays).isEmpty {
@@ -462,6 +544,9 @@ final class AlarmEngine: ObservableObject {
                 } else {
                     NotificationScheduler.shared.clearDeliveredAlarmNotifications(for: current.id)
                     NotificationScheduler.shared.stopNativeAlarmKitIfActive(for: current.id)
+                    Task {
+                        await AlarmKitBridge.shared.stopMorningAlarmAndVerifyRepeat(for: current)
+                    }
                 }
             }
             audioManager.completeWakeMissionAndCelebrate()

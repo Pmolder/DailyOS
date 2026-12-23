@@ -16,6 +16,7 @@ struct AlarmRingingView: View {
     private enum WakeStage {
         case ringingGate
         case stage1Physical
+        case stage1BSecondaryBarcode
         case stage2BrainGame
         case stage3Activation
         case wakeComplete
@@ -55,12 +56,17 @@ struct AlarmRingingView: View {
 
     private let uiTickTimer = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
 
+    private var hasSecondaryBarcodeMission: Bool {
+        alarm.hasSecondaryBarcodeMission
+    }
+
     private var hasStage3Activation: Bool {
         alarm.stage3Enabled && !alarm.stage3ChecklistItems.isEmpty
     }
 
     private var totalStageCount: Int {
         var count = 1
+        if hasSecondaryBarcodeMission { count += 1 }
         if resolvedBrainGame != nil { count += 1 }
         if hasStage3Activation { count += 1 }
         return count
@@ -73,6 +79,21 @@ struct AlarmRingingView: View {
                 solarRingingGateView
             case .stage1Physical:
                 stage1PhysicalContainerView
+            case .stage1BSecondaryBarcode:
+                BarcodeMissionView(
+                    targetBarcodeValue: alarm.secondaryBarcodeValue ?? "",
+                    targetBarcodeLabel: alarm.secondaryBarcodeDisplayName,
+                    allowCancelWhenNotGuidedAccess: !alarmEngine.isGuidedAccessEnabled,
+                    onDismissUnblocked: {
+                        restoreScreenBrightnessIfNeeded()
+                        onDismissAlarm()
+                    },
+                    onCompleted: { scanSummary in
+                        physicalCompletionSummary = "\(physicalCompletionSummary) + \(scanSummary)"
+                        advanceAfterStage1B()
+                    }
+                )
+                .transition(.opacity)
             case .stage2BrainGame:
                 if let game = resolvedBrainGame {
                     BrainGameContainerView(
@@ -223,8 +244,14 @@ struct AlarmRingingView: View {
                     .padding(.vertical, 9)
                     .background(SolarTheme.obsidian.opacity(0.92), in: Capsule())
 
+                    if hasSecondaryBarcodeMission {
+                        Label("Then Scan: \(alarm.secondaryBarcodeDisplayName)", systemImage: "barcode.viewfinder")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(SolarTheme.obsidian.opacity(0.88))
+                    }
+
                     if let brain = resolvedBrainGame {
-                        Label("Then Stage 2: \(brain.displayName)", systemImage: brain.iconName)
+                        Label("Then Brain Game: \(brain.displayName)", systemImage: brain.iconName)
                             .font(.caption.weight(.bold))
                             .foregroundStyle(SolarTheme.obsidian.opacity(0.8))
                     }
@@ -599,6 +626,17 @@ struct AlarmRingingView: View {
         _ = alarmEngine.silenceForChallenge()
         UINotificationFeedbackGenerator().notificationOccurred(.success)
 
+        if hasSecondaryBarcodeMission {
+            withAnimation(.spring(response: 0.32)) {
+                stage = .stage1BSecondaryBarcode
+            }
+        } else {
+            advanceAfterStage1B()
+        }
+    }
+
+    private func advanceAfterStage1B() {
+        _ = alarmEngine.silenceForChallenge()
         if resolvedBrainGame != nil {
             withAnimation(.spring(response: 0.35)) {
                 stage = .stage2BrainGame

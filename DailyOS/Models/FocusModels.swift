@@ -204,6 +204,9 @@ struct AlarmBackupDTO: Codable {
     var qrGraceSeconds: Int?
     var brainGameModeRaw: String?
     var reflexThresholdMs: Int?
+    var secondaryMissionEnabled: Bool?
+    var secondaryBarcodeValue: String?
+    var secondaryBarcodeLabel: String?
     var createdAt: Date
 }
 

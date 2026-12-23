@@ -18,6 +18,8 @@ enum AppResetManager {
         FocusAutoSessionEngine.shared.endCurrentSession(markDismissedIfScheduled: false)
         FocusNudgeScheduler.shared.cancelAllNudges()
         FocusPiPManager.shared.stopAndDisarmPiP()
+        AlarmKitBridge.shared.cancelFiveSecondTestAlarm()
+        Task { _ = await AlarmKitBridge.shared.clearAllGhostSystemAlarms() }
 
         // 2. Delete all SwiftData records across every registered @Model type
         try? modelContext.delete(model: HabitItem.self)

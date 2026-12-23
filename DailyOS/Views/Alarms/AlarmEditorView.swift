@@ -24,6 +24,18 @@ struct AlarmEditorView: View {
     @State private var stepsLimitExtraSeconds: Int = 0
     @State private var qrGraceSeconds: Int = 60
 
+    // Secondary Main Task (Barcode Scan immediately after Stage 1)
+    @State private var secondaryMissionEnabled: Bool = false
+    @State private var secondaryBarcodeValue: String? = nil
+    @State private var secondaryBarcodeLabel: String = ""
+    @State private var showingBarcodeScannerSheet: Bool = false
+
+    // Compact 5-Second Native AlarmKit Editor Test State
+    @State private var isScheduling5sTest: Bool = false
+    @State private var test5sStatusMessage: String? = nil
+    @State private var test5sIsError: Bool = false
+    @State private var test5sScheduledActive: Bool = false
+
     // Stage-2 Cognitive Brain Game (defaults to Daily Random)
     @State private var selectedBrainGame: BrainGameMode = .random
     @State private var reflexThresholdMs: Int = WakeQRStorage.defaultReflexThresholdMs
@@ -369,6 +381,69 @@ struct AlarmEditorView: View {
                                     }
                                     .buttonStyle(.plain)
                                 }
+
+                                Divider().overlay(DailyOSTheme.hairline)
+
+                                // Compact 5-Second Native AlarmKit Test Pill
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            triggerFiveSecondNativeTest()
+                                        } label: {
+                                            HStack(spacing: 7) {
+                                                if isScheduling5sTest {
+                                                    ProgressView()
+                                                        .scaleEffect(0.75)
+                                                        .tint(DailyOSTheme.solarAccent)
+                                                } else {
+                                                    Image(systemName: "bell.and.waves.left.and.right.fill")
+                                                        .font(.system(size: 12, weight: .bold))
+                                                }
+                                                Text("Test Alarm (5s)")
+                                                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                                            }
+                                            .foregroundStyle(DailyOSTheme.solarAccent)
+                                            .padding(.horizontal, 13)
+                                            .padding(.vertical, 8)
+                                            .background(DailyOSTheme.solarAccent.opacity(0.15), in: Capsule())
+                                            .overlay(
+                                                Capsule().stroke(DailyOSTheme.solarAccent.opacity(0.42), lineWidth: 1)
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isScheduling5sTest)
+
+                                        Spacer(minLength: 4)
+
+                                        if test5sScheduledActive {
+                                            Button {
+                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                                AlarmKitBridge.shared.cancelFiveSecondTestAlarm()
+                                                test5sScheduledActive = false
+                                                test5sStatusMessage = "5s test alarm cancelled"
+                                                test5sIsError = false
+                                            } label: {
+                                                Text("Cancel")
+                                                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                                                    .foregroundStyle(Color(hex: "#FF6B6B"))
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background(Color(hex: "#FF6B6B").opacity(0.14), in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        } else {
+                                            Text("Native AlarmKit")
+                                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                                .foregroundStyle(DailyOSTheme.eyebrow)
+                                        }
+                                    }
+
+                                    if let msg = test5sStatusMessage {
+                                        Text(msg)
+                                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(test5sIsError ? Color(hex: "#FF6B6B") : DailyOSTheme.emerald)
+                                    }
+                                }
                             }
                             .padding(16)
                             .ambientCard(cornerRadius: 20)
@@ -540,6 +615,109 @@ struct AlarmEditorView: View {
                             }
                             .padding(16)
                             .ambientCard(cornerRadius: 20)
+                        }
+
+                        // 4b. SECONDARY MAIN TASK (AFTER PRIMARY — BARCODE SCAN)
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("SECONDARY MAIN TASK (AFTER PRIMARY)")
+                                .eyebrowStyle()
+
+                            VStack(alignment: .leading, spacing: 12) {
+                                Toggle(isOn: Binding(
+                                    get: { secondaryMissionEnabled },
+                                    set: { newValue in
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        secondaryMissionEnabled = newValue
+                                        if newValue && (secondaryBarcodeValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            showingBarcodeScannerSheet = true
+                                        }
+                                    }
+                                )) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "barcode.viewfinder")
+                                            .font(.system(size: 16, weight: .bold))
+                                            .foregroundStyle(DailyOSTheme.solarAccent)
+                                            .frame(width: 32, height: 32)
+                                            .background(DailyOSTheme.solarAccent.opacity(0.15), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Add Barcode Scan After Primary")
+                                                .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                                                .foregroundStyle(Color.white)
+                                            Text("Fires immediately after Stage 1 (e.g., Squats → Barcode)")
+                                                .font(.system(size: 11, weight: .medium, design: .rounded))
+                                                .foregroundStyle(DailyOSTheme.eyebrow)
+                                        }
+                                    }
+                                }
+                                .tint(DailyOSTheme.solarAccent)
+
+                                if secondaryMissionEnabled {
+                                    Divider().overlay(DailyOSTheme.hairline)
+
+                                    HStack(spacing: 10) {
+                                        if let code = secondaryBarcodeValue, !code.isEmpty {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .font(.system(size: 12, weight: .bold))
+                                                    .foregroundStyle(DailyOSTheme.emerald)
+                                                Text(maskedBarcodeBadge(code))
+                                                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                                                    .foregroundStyle(DailyOSTheme.emerald)
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(DailyOSTheme.emerald.opacity(0.14), in: Capsule())
+                                            .overlay(Capsule().stroke(DailyOSTheme.emerald.opacity(0.35), lineWidth: 1))
+                                        } else {
+                                            Text("No barcode scanned yet")
+                                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                                .foregroundStyle(DailyOSTheme.solarAccent)
+                                        }
+
+                                        Spacer()
+
+                                        Button {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            showingBarcodeScannerSheet = true
+                                        } label: {
+                                            Label(
+                                                (secondaryBarcodeValue ?? "").isEmpty ? "Scan Now" : "Re-scan",
+                                                systemImage: "camera.viewfinder"
+                                            )
+                                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                                            .foregroundStyle(Color.black)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .background(DailyOSTheme.solarAccent, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text("Item Name")
+                                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(DailyOSTheme.eyebrow)
+
+                                        TextField(
+                                            "",
+                                            text: $secondaryBarcodeLabel,
+                                            prompt: Text("e.g. Toothpaste, Bathroom Soap, Coffee").foregroundStyle(Color.white.opacity(0.32))
+                                        )
+                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(Color.white)
+                                        .padding(12)
+                                        .background(DailyOSTheme.inputSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(DailyOSTheme.hairline, lineWidth: 1))
+                                    }
+                                }
+                            }
+                            .padding(16)
+                            .ambientCard(
+                                accent: secondaryMissionEnabled ? DailyOSTheme.solarAccent : nil,
+                                cornerRadius: 20,
+                                washOpacity: 0.06
+                            )
                         }
 
                         // 5. BRAIN GAME (Stage 2)
@@ -755,6 +933,70 @@ struct AlarmEditorView: View {
         .onDisappear {
             AlarmEngine.shared.stopPreview()
         }
+        .sheet(isPresented: $showingBarcodeScannerSheet, onDismiss: {
+            if (secondaryBarcodeValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                secondaryMissionEnabled = false
+            }
+        }) {
+            BarcodeScannerSheet { scannedValue in
+                secondaryBarcodeValue = scannedValue
+                secondaryMissionEnabled = true
+            }
+        }
+    }
+
+    private func maskedBarcodeBadge(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= 4 { return "\(trimmed) ✓" }
+        return "••••\(trimmed.suffix(4)) ✓"
+    }
+
+    private func triggerFiveSecondNativeTest() {
+        guard !isScheduling5sTest else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        AlarmEngine.shared.stopPreview()
+        isScheduling5sTest = true
+        test5sStatusMessage = nil
+        test5sIsError = false
+
+        let cleanBarcode = secondaryBarcodeValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValidBarcode = secondaryMissionEnabled && !(cleanBarcode ?? "").isEmpty
+        let cleanBarcodeLabel = secondaryBarcodeLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let config = EditorTestAlarmConfig(
+            testID: UUID().uuidString,
+            label: label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "5s Test Alarm" : label.trimmingCharacters(in: .whitespacesAndNewlines),
+            soundID: selectedSoundscape.rawValue,
+            missionTypeRaw: selectedMission.rawValue,
+            repGoal: repGoal,
+            stepGoal: max(50, min(5000, stepGoal)),
+            stepsTimeLimitSeconds: totalStepsLimitSeconds,
+            qrGraceSeconds: qrGraceSeconds,
+            secondaryMissionEnabled: hasValidBarcode,
+            secondaryBarcodeValue: hasValidBarcode ? cleanBarcode : nil,
+            secondaryBarcodeLabel: cleanBarcodeLabel.isEmpty ? nil : cleanBarcodeLabel,
+            brainGameModeRaw: selectedBrainGame.rawValue,
+            reflexThresholdMs: reflexThresholdMs,
+            stage3Enabled: stage3Enabled,
+            stage3TimeLimitSeconds: stage3TimeLimitSeconds,
+            stage3ChecklistItems: stage3ChecklistItems
+        )
+
+        Task {
+            let result = await AlarmKitBridge.shared.scheduleFiveSecondTestAlarm(config: config)
+            isScheduling5sTest = false
+            switch result {
+            case .success:
+                test5sScheduledActive = true
+                test5sIsError = false
+                test5sStatusMessage = "Lock screen now — ringing in 5s…"
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            case .failure(let error):
+                test5sScheduledActive = false
+                test5sIsError = true
+                test5sStatusMessage = error.localizedDescription
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            }
+        }
     }
 
     private func soundPreviewCircleButton(for sound: AlarmSoundscape) -> some View {
@@ -802,6 +1044,9 @@ struct AlarmEditorView: View {
             stepsLimitMinutes = limit / 60
             stepsLimitExtraSeconds = limit % 60
             qrGraceSeconds = max(20, min(180, alarm.qrGraceSeconds))
+            secondaryMissionEnabled = alarm.hasSecondaryBarcodeMission
+            secondaryBarcodeValue = alarm.secondaryBarcodeValue
+            secondaryBarcodeLabel = alarm.secondaryBarcodeLabel ?? ""
             selectedBrainGame = alarm.brainGameMode
             reflexThresholdMs = max(180, min(350, alarm.reflexThresholdMs))
             stage3Enabled = alarm.stage3Enabled
@@ -822,6 +1067,9 @@ struct AlarmEditorView: View {
             stepsLimitMinutes = 10
             stepsLimitExtraSeconds = 0
             qrGraceSeconds = 60
+            secondaryMissionEnabled = false
+            secondaryBarcodeValue = nil
+            secondaryBarcodeLabel = ""
             reflexThresholdMs = WakeQRStorage.defaultReflexThresholdMs
             stage3Enabled = true
             stage3TimeLimitSeconds = 120
@@ -836,6 +1084,11 @@ struct AlarmEditorView: View {
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let clampedSteps = max(50, min(5000, stepGoal))
         let clampedTimeLimit = totalStepsLimitSeconds
+        let cleanedBarcode = secondaryBarcodeValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValidBarcode = !(cleanedBarcode ?? "").isEmpty
+        let effectiveSecondaryEnabled = secondaryMissionEnabled && hasValidBarcode
+        let cleanedBarcodeLabel = secondaryBarcodeLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBarcodeLabel: String? = cleanedBarcodeLabel.isEmpty ? nil : cleanedBarcodeLabel
 
         if let alarm = alarmToEdit {
             alarm.label = cleanLabel
@@ -849,6 +1102,9 @@ struct AlarmEditorView: View {
             alarm.stepGoal = clampedSteps
             alarm.stepsTimeLimitSeconds = clampedTimeLimit
             alarm.qrGraceSeconds = qrGraceSeconds
+            alarm.secondaryMissionEnabled = effectiveSecondaryEnabled
+            alarm.secondaryBarcodeValue = hasValidBarcode ? cleanedBarcode : nil
+            alarm.secondaryBarcodeLabel = resolvedBarcodeLabel
             alarm.brainGameMode = selectedBrainGame
             alarm.reflexThresholdMs = reflexThresholdMs
             alarm.bedtimeReminderEnabled = false
@@ -879,7 +1135,10 @@ struct AlarmEditorView: View {
                 bedtimeReminderEnabled: false,
                 stage3Enabled: stage3Enabled,
                 stage3TimeLimitSeconds: stage3TimeLimitSeconds,
-                stage3ChecklistItems: stage3ChecklistItems
+                stage3ChecklistItems: stage3ChecklistItems,
+                secondaryMissionEnabled: effectiveSecondaryEnabled,
+                secondaryBarcodeValue: hasValidBarcode ? cleanedBarcode : nil,
+                secondaryBarcodeLabel: resolvedBarcodeLabel
             )
             modelContext.insert(newAlarm)
         }

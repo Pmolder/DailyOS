@@ -65,6 +65,9 @@ enum BackupService {
                     qrGraceSeconds: $0.qrGraceSeconds,
                     brainGameModeRaw: $0.brainGameModeRaw,
                     reflexThresholdMs: $0.reflexThresholdMs,
+                    secondaryMissionEnabled: $0.secondaryMissionEnabled,
+                    secondaryBarcodeValue: $0.secondaryBarcodeValue,
+                    secondaryBarcodeLabel: $0.secondaryBarcodeLabel,
                     createdAt: $0.createdAt
                 )
             },
@@ -175,6 +178,9 @@ enum BackupService {
                 qrGraceSeconds: dto.qrGraceSeconds ?? 60,
                 brainGameMode: BrainGameMode(rawValue: dto.brainGameModeRaw ?? "") ?? .random,
                 reflexThresholdMs: dto.reflexThresholdMs ?? 260,
+                secondaryMissionEnabled: dto.secondaryMissionEnabled ?? false,
+                secondaryBarcodeValue: dto.secondaryBarcodeValue,
+                secondaryBarcodeLabel: dto.secondaryBarcodeLabel,
                 createdAt: dto.createdAt
             )
             item.repeatDaysRaw = dto.repeatDaysRaw

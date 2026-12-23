@@ -18,20 +18,31 @@ enum WavFileSynthesizer {
         return soundsURL
     }
 
-    /// Generates all custom notification, nuclear siren, and chime `.wav` files in `~/Library/Sounds` if missing.
-    static func ensureCustomSoundsInstalled() {
+    /// Returns `true` only if the file exists at `url` and has a valid non-empty WAV header/body (> 44 bytes).
+    static func isValidNonEmptyWav(at url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = attrs[.size] as? NSNumber else {
+            return false
+        }
+        return fileSize.intValue > 44
+    }
+
+    /// Generates all custom notification, nuclear siren, chime, and soundscape `.wav` files in `~/Library/Sounds`
+    /// if missing or 0 bytes (or unconditionally when `forceRegenerate == true`, e.g., after an `iLoader` reinstall).
+    static func ensureCustomSoundsInstalled(forceRegenerate: Bool = false) {
         let dir = librarySoundsDirectory
 
         // 1. Nuclear Siren / Klaxon (always ensure present)
         let nuclearURL = dir.appendingPathComponent("nuclear_siren.wav")
-        if !FileManager.default.fileExists(atPath: nuclearURL.path) {
+        if forceRegenerate || !isValidNonEmptyWav(at: nuclearURL) {
             let wavData = makeNuclearSirenWavData(durationSeconds: 4.0)
             try? wavData.write(to: nuclearURL, options: .atomic)
         }
 
         // 2. Focus Escalating Warning Klaxon
         let focusWarnURL = dir.appendingPathComponent("focus_warning.wav")
-        if !FileManager.default.fileExists(atPath: focusWarnURL.path) {
+        if forceRegenerate || !isValidNonEmptyWav(at: focusWarnURL) {
             let wavData = makeAlarmToneWavData(
                 baseFreq: 698.46,
                 secondaryFreq: 1046.5,
@@ -43,7 +54,7 @@ enum WavFileSynthesizer {
 
         // 3. Good Morning Completion Chime
         let chimeURL = dir.appendingPathComponent("good_morning_chime.wav")
-        if !FileManager.default.fileExists(atPath: chimeURL.path) {
+        if forceRegenerate || !isValidNonEmptyWav(at: chimeURL) {
             let wavData = makeArpeggioWavData(notesHz: [523.25, 659.25, 783.99, 1046.50, 1318.51], noteDuration: 0.16)
             try? wavData.write(to: chimeURL, options: .atomic)
         }
@@ -52,7 +63,7 @@ enum WavFileSynthesizer {
         for option in NotificationSoundOption.allCases {
             guard let fileName = option.soundFileName else { continue }
             let targetURL = dir.appendingPathComponent(fileName)
-            if !FileManager.default.fileExists(atPath: targetURL.path) {
+            if forceRegenerate || !isValidNonEmptyWav(at: targetURL) {
                 let wavData = makeArpeggioWavData(notesHz: option.notesHz, noteDuration: 0.22)
                 try? wavData.write(to: targetURL, options: .atomic)
             }
@@ -62,7 +73,7 @@ enum WavFileSynthesizer {
         for tone in AlarmTone.allCases {
             guard let fileName = tone.bundledFileName, fileName != "nuclear_siren.wav" else { continue }
             let targetURL = dir.appendingPathComponent(fileName)
-            if !FileManager.default.fileExists(atPath: targetURL.path) {
+            if forceRegenerate || !isValidNonEmptyWav(at: targetURL) {
                 let wavData = makeAlarmToneWavData(
                     baseFreq: tone.baseFrequency,
                     secondaryFreq: tone.secondaryFrequency,
@@ -74,17 +85,30 @@ enum WavFileSynthesizer {
         }
     }
 
-    /// Ensures the procedural `.wav` file for the selected `AlarmSoundscape` exists in `~/Library/Sounds`
-    /// so repeating lock-screen `UNNotificationSound(named:)` alerts play the exact chosen soundscape.
-    @discardableResult
-    static func ensureSoundscapeWavInstalled(for soundscape: AlarmSoundscape) -> String {
+    /// Verifies that the procedural `.wav` for `soundscape` exists and is > 44 bytes inside `~/Library/Sounds`,
+    /// regenerating it automatically if missing, corrupted (0 bytes), or `force == true`.
+    /// Returns the verified filename if ready on disk, or `nil` so callers can safely fall back to `.default`.
+    static func verifyOrRegenerateSoundscapeWav(for soundscape: AlarmSoundscape, force: Bool = false) -> String? {
         let fileName = soundscape.fileName
         let targetURL = librarySoundsDirectory.appendingPathComponent(fileName)
-        if !FileManager.default.fileExists(atPath: targetURL.path) {
+        if force || !isValidNonEmptyWav(at: targetURL) {
             let wavData = AlarmSoundSynthesizer.wavData(for: soundscape)
-            try? wavData.write(to: targetURL, options: .atomic)
+            guard wavData.count > 44 else { return nil }
+            do {
+                try wavData.write(to: targetURL, options: .atomic)
+            } catch {
+                print("[WavFileSynthesizer] Failed writing \(fileName): \(error.localizedDescription)")
+                return nil
+            }
         }
-        return fileName
+        return isValidNonEmptyWav(at: targetURL) ? fileName : nil
+    }
+
+    /// Ensures the procedural `.wav` file for the selected `AlarmSoundscape` exists in `~/Library/Sounds`
+    /// so repeating lock-screen alerts play the exact chosen soundscape.
+    @discardableResult
+    static func ensureSoundscapeWavInstalled(for soundscape: AlarmSoundscape) -> String {
+        verifyOrRegenerateSoundscapeWav(for: soundscape, force: false) ?? soundscape.fileName
     }
 
     /// Returns a URL for a sound file, checking `Bundle.main` first, then `~/Library/Sounds`.

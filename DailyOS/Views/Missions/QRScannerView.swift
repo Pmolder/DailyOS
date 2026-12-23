@@ -109,7 +109,9 @@ final class QRScannerController: NSObject, ObservableObject, AVCaptureMetadataOu
         if session.canAddOutput(output) {
             session.addOutput(output)
             output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
-            let wanted: [AVMetadataObject.ObjectType] = [.qr, .ean13, .ean8, .code128, .upce]
+            let wanted: [AVMetadataObject.ObjectType] = [
+                .ean13, .ean8, .upce, .code128, .code39, .code93, .pdf417, .qr, .dataMatrix
+            ]
             let supported = output.availableMetadataObjectTypes
             output.metadataObjectTypes = wanted.filter { supported.contains($0) }
         }

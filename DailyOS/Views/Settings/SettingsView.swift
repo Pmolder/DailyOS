@@ -14,6 +14,7 @@ struct SettingsView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject private var alarmEngine = AlarmEngine.shared
+    @ObservedObject private var alarmKitBridge = AlarmKitBridge.shared
     @ObservedObject private var notificationScheduler = NotificationScheduler.shared
     @ObservedObject private var dailyNotificationManager = DailyNotificationManager.shared
     @ObservedObject private var focusManager = FocusAccountabilityManager.shared
@@ -46,6 +47,7 @@ struct SettingsView: View {
     @State private var practiceBrainGame: BrainGameMode?
     @State private var lastPracticeSummary: String?
     @State private var isClearingGhostAlarms: Bool = false
+    @State private var isResyncingAlarmKit: Bool = false
     @State private var ghostAlarmResetMessage: String? = nil
 
     // Google Integration State
@@ -109,6 +111,9 @@ struct SettingsView: View {
                         // 1. Wake-Up QR / Barcode Registration
                         wakeQRCard
 
+                        // 1b. Live Native AlarmKit Health & Next-Fire Diagnostic
+                        systemAlarmKitStatusCard
+
                         // 2. Test Solar-Orange Wake Screen & Stage-2 Brain Games
                         wakeAndBrainSandboxCard
 
@@ -128,7 +133,7 @@ struct SettingsView: View {
                         dangerZoneCard
 
                         // Visible Build & Feature Verification Tag
-                        Text("DailyOS v4.6.6 • Concurrent Tasks")
+                        Text("DailyOS v4.6.9 • Pure AlarmKit")
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
                             .foregroundStyle(DailyOSTheme.eyebrow.opacity(0.85))
                             .frame(maxWidth: .infinity, alignment: .center)
@@ -463,6 +468,174 @@ struct SettingsView: View {
         }
         .padding(18)
         .ambientCard(cornerRadius: 22)
+    }
+
+    // MARK: - 1b. System AlarmKit Health & Next-Fire Diagnostic Card
+
+    private var systemAlarmKitStatusCard: some View {
+        let snap = alarmKitBridge.healthSnapshot
+        let authColor: Color = {
+            if snap.isAuthorized { return DailyOSTheme.emerald }
+            if snap.isDenied { return Color(hex: "#FF6B6B") }
+            return DailyOSTheme.solarAccent
+        }()
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("SYSTEM ALARMKIT STATUS")
+                    .eyebrowStyle()
+                Spacer()
+                if snap.didRecoverAfterReinstall {
+                    Text("iLoader Auto-Repaired")
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(DailyOSTheme.emerald)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(DailyOSTheme.emerald.opacity(0.16), in: Capsule())
+                }
+            }
+
+            // Authorization Row (tappable when Denied or Not Determined)
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                if snap.isDenied {
+                    openSystemSettings()
+                } else if snap.isNotDetermined {
+                    Task {
+                        _ = await alarmKitBridge.requestAuthorizationFromSettings()
+                    }
+                } else {
+                    Task {
+                        _ = await alarmKitBridge.refreshHealthSnapshot()
+                    }
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    iconBadge("alarm.waves.left.and.right.fill", color: authColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AlarmKit Authorization")
+                            .font(.system(size: 14, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Color.white)
+                        Text(snap.isAuthorized
+                             ? "Native iOS 26 system alarms active"
+                             : (snap.isDenied ? "Tap to enable in iOS Settings" : "Tap to grant permission"))
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(DailyOSTheme.eyebrow)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Text(snap.authorizationLabel)
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(authColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(authColor.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(authColor.opacity(0.32), lineWidth: 1))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Divider().overlay(DailyOSTheme.hairline)
+
+            // Live Armed System Alarms Row
+            HStack(spacing: 12) {
+                iconBadge("checkmark.shield.fill", color: snap.armedMorningCount > 0 ? DailyOSTheme.emerald : DailyOSTheme.solarAccent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Armed System Alarms")
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color.white)
+                    Text(snap.lastSyncStatus)
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(DailyOSTheme.eyebrow)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 6)
+                Text(snap.armedMorningSummary)
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(snap.armedMorningCount > 0 ? DailyOSTheme.emerald : DailyOSTheme.eyebrow)
+            }
+
+            Divider().overlay(DailyOSTheme.hairline)
+
+            // Re-Sync Now + Clear Ghost System Alarms Actions
+            HStack(spacing: 10) {
+                Button {
+                    guard !isResyncingAlarmKit else { return }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    isResyncingAlarmKit = true
+                    ghostAlarmResetMessage = nil
+                    Task {
+                        let alarms = SharedModelContainer.shared.fetchAlarms()
+                        await alarmKitBridge.verifyAndRepairMorningAlarms(alarms: alarms, forceFullRepair: true)
+                        await notificationScheduler.rescheduleAll()
+                        isResyncingAlarmKit = false
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isResyncingAlarmKit {
+                            ProgressView().scaleEffect(0.75).tint(Color.black)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                        Text("Re-Sync Now")
+                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                    }
+                    .foregroundStyle(Color.black)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(DailyOSTheme.solarAccent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isResyncingAlarmKit || isClearingGhostAlarms)
+
+                Button {
+                    guard !isClearingGhostAlarms else { return }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    isClearingGhostAlarms = true
+                    ghostAlarmResetMessage = nil
+                    Task {
+                        let cleared = await AlarmKitBridge.shared.clearAllGhostSystemAlarms()
+                        isClearingGhostAlarms = false
+                        ghostAlarmResetMessage = "Cleared \(cleared) stuck alarms & re-synced"
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isClearingGhostAlarms {
+                            ProgressView().scaleEffect(0.75).tint(Color(hex: "#FF6B6B"))
+                        } else {
+                            Image(systemName: "bell.slash.fill")
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                        Text("Clear Ghosts")
+                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                    }
+                    .foregroundStyle(Color(hex: "#FF6B6B"))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(Color(hex: "#FF6B6B").opacity(0.14), in: Capsule())
+                    .overlay(Capsule().stroke(Color(hex: "#FF6B6B").opacity(0.32), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(isClearingGhostAlarms || isResyncingAlarmKit)
+            }
+
+            if let ghostAlarmResetMessage {
+                Text(ghostAlarmResetMessage)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(DailyOSTheme.emerald)
+            }
+        }
+        .padding(18)
+        .ambientCard(
+            accent: snap.isAuthorized ? DailyOSTheme.emerald : DailyOSTheme.solarAccent,
+            cornerRadius: 22,
+            washOpacity: 0.07
+        )
     }
 
     // MARK: - 2. Test Wake Screen & Brain Games Card
@@ -1175,12 +1348,18 @@ struct SettingsView: View {
         .ambientCard(cornerRadius: 22)
     }
 
-    // MARK: - 7. Danger Zone (Two-Step Factory Reset)
+    // MARK: - 7. Danger Zone (Data & Reset)
 
     private var dangerZoneCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("DANGER ZONE")
-                .eyebrowStyle()
+            HStack {
+                Text("DATA & RESET")
+                    .eyebrowStyle()
+                Spacer()
+                Text("DailyOS v4.6.9 • Pure AlarmKit")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundStyle(DailyOSTheme.solarAccent)
+            }
 
             Button {
                 UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
@@ -1284,6 +1463,7 @@ struct SettingsView: View {
         Task {
             await notificationScheduler.refreshAuthorizationStatus()
             queuedFocusAlertsCount = await FocusNudgeScheduler.shared.countQueuedFocusAlerts()
+            _ = await alarmKitBridge.refreshHealthSnapshot()
         }
     }
 
@@ -1298,8 +1478,8 @@ struct SettingsView: View {
     }
 
     private var installedVersionDisplay: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.6"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "28"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.9"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "29"
         return "v\(short) (Build \(build))"
     }
 
