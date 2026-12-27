@@ -43,6 +43,8 @@ enum AppResetManager {
             UserDefaults.standard.removePersistentDomain(forName: bundleID)
             UserDefaults.standard.synchronize()
         }
+        UserDefaults.standard.removeObject(forKey: HabitDisplayPreferences.habitRingsCollapsedKey)
+        HabitCardExpansionStore.shared.resetAll()
 
         GoogleAuthService.shared.signOut()
         GoogleCalendarSelectionStore.clearAll()

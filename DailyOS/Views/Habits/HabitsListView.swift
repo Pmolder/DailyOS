@@ -31,21 +31,28 @@ struct HabitsListView: View {
     @ObservedObject private var notificationScheduler = NotificationScheduler.shared
     @ObservedObject private var calendarCompletions = CalendarEventCompletionStore.shared
     @ObservedObject private var focusManager = FocusAccountabilityManager.shared
+    @ObservedObject private var expansionStore = HabitCardExpansionStore.shared
 
-    @State private var isScoreCardExpanded: Bool = true
+    @AppStorage(HabitDisplayPreferences.habitRingsCollapsedKey) private var isHabitRingsCollapsed: Bool = false
     @State private var showingCreateSheet: Bool = false
     @State private var showingStreakSheet: Bool = false
-    @State private var showingAnalyticsSheet: Bool = false
     @State private var showingNotificationStudio: Bool = false
     @State private var activeRoutineSheet: RoutineType? = nil
     @State private var quantityAdjustHabit: HabitItem?
+    @State private var selectedHabitIDForDetail: UUID? = nil
 
-    // Drag-and-drop, Reorder Mode & Spotlight Celebration State
+    // Drag-and-drop & Spotlight Celebration State
     @State private var draggingHabitID: UUID? = nil
-    @State private var isReorderMode: Bool = false
     @State private var primePulse: Bool = false
     @State private var spotlightShimmerTrigger: Int = 0
     @State private var routineBurstTrigger: [UUID: Int] = [:]
+
+    private var isScoreCardExpandedBinding: Binding<Bool> {
+        Binding(
+            get: { !isHabitRingsCollapsed },
+            set: { isHabitRingsCollapsed = !$0 }
+        )
+    }
 
     private var activeHabits: [HabitItem] {
         allHabits.filter { !$0.isArchived }
@@ -137,11 +144,18 @@ struct HabitsListView: View {
         return nil
     }
 
-    private var displayedHabits: [HabitItem] {
-        if isReorderMode { return activeHabits }
-        return activeHabits.sorted { lhs, rhs in
-            let lMap = HabitMetricsEngine.logsByDayKey(for: lhs.id, allLogs: allLogs)
-            let rMap = HabitMetricsEngine.logsByDayKey(for: rhs.id, allLogs: allLogs)
+    private func buildLogMapsByHabitID() -> [UUID: [String: HabitLog]] {
+        var maps: [UUID: [String: HabitLog]] = [:]
+        for log in allLogs {
+            maps[log.habitID, default: [:]][log.dayKey] = log
+        }
+        return maps
+    }
+
+    private func displayedHabits(using logMaps: [UUID: [String: HabitLog]]) -> [HabitItem] {
+        activeHabits.sorted { lhs, rhs in
+            let lMap = logMaps[lhs.id] ?? [:]
+            let rMap = logMaps[rhs.id] ?? [:]
             let lSpot = spotlightAccent(for: lhs, logMap: lMap) != nil
             let rSpot = spotlightAccent(for: rhs, logMap: rMap) != nil
             if lSpot != rSpot { return lSpot }
@@ -201,26 +215,6 @@ struct HabitsListView: View {
 
                             Spacer(minLength: 4)
 
-                            // Analytics / Stats Circular Button
-                            if !activeHabits.isEmpty {
-                                FrostedCircleButton(icon: "chart.xyaxis.line", size: 34) {
-                                    showingAnalyticsSheet = true
-                                }
-                            }
-
-                            // Reorder Mode Fallback Button (when 2+ habits exist)
-                            if activeHabits.count > 1 {
-                                FrostedCircleButton(
-                                    icon: isReorderMode ? "checkmark" : "arrow.up.arrow.down",
-                                    size: 34,
-                                    tint: isReorderMode ? DailyOSTheme.skyGlow : Color.white
-                                ) {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                        isReorderMode.toggle()
-                                    }
-                                }
-                            }
-
                             // Daily Notification Studio Circular Bell Button
                             FrostedCircleButton(icon: "bell.badge", size: 34) {
                                 showingNotificationStudio = true
@@ -260,7 +254,7 @@ struct HabitsListView: View {
                         // 2. Collapsible Dual-Ring "Today's Overview" Hero Card (Pure Habits + Separate To-Do Ring)
                         TodayScoreHeroCard(
                             summary: todayScore,
-                            isExpanded: $isScoreCardExpanded,
+                            isExpanded: isScoreCardExpandedBinding,
                             onTapTodoRing: onOpenFocusTab
                         )
 
@@ -298,65 +292,46 @@ struct HabitsListView: View {
                             .frame(maxWidth: .infinity)
                             .ambientCard(accent: DailyOSTheme.skyGlow, cornerRadius: 22, washOpacity: 0.06)
                         } else {
-                            LazyVStack(spacing: 14) {
-                                ForEach(Array(displayedHabits.enumerated()), id: \.element.id) { index, habit in
-                                    let logMap = HabitMetricsEngine.logsByDayKey(for: habit.id, allLogs: allLogs)
+                            let logMaps = buildLogMapsByHabitID()
+                            let orderedHabits = displayedHabits(using: logMaps)
+                            let now = Date()
+
+                            LazyVStack(spacing: 12) {
+                                ForEach(Array(orderedHabits.enumerated()), id: \.element.id) { index, habit in
+                                    let logMap = logMaps[habit.id] ?? [:]
                                     let isBeingDragged = draggingHabitID == habit.id
                                     let spotColor = spotlightAccent(for: habit, logMap: logMap)
+                                    let isExpanded = expansionStore.isExpanded(habit.id)
+                                    let precomputedCells = HabitBoxGridEngine.buildCells(
+                                        for: habit,
+                                        logMap: logMap,
+                                        isExpanded: isExpanded,
+                                        referenceDate: now
+                                    )
 
-                                    HStack(spacing: 10) {
-                                        if isReorderMode {
-                                            VStack(spacing: 6) {
-                                                Button {
-                                                    moveHabit(at: index, direction: -1)
-                                                } label: {
-                                                    Image(systemName: "chevron.up")
-                                                        .font(.system(size: 12, weight: .bold))
-                                                        .foregroundStyle(index == 0 ? DailyOSTheme.eyebrow.opacity(0.35) : Color.white)
-                                                        .frame(width: 30, height: 30)
-                                                        .background(DailyOSTheme.buttonSurface, in: Circle())
-                                                }
-                                                .buttonStyle(.plain)
-                                                .disabled(index == 0)
-
-                                                Image(systemName: "line.3.horizontal")
-                                                    .font(.system(size: 11, weight: .semibold))
-                                                    .foregroundStyle(DailyOSTheme.eyebrow)
-
-                                                Button {
-                                                    moveHabit(at: index, direction: 1)
-                                                } label: {
-                                                    Image(systemName: "chevron.down")
-                                                        .font(.system(size: 12, weight: .bold))
-                                                        .foregroundStyle(index == displayedHabits.count - 1 ? DailyOSTheme.eyebrow.opacity(0.35) : Color.white)
-                                                        .frame(width: 30, height: 30)
-                                                        .background(DailyOSTheme.buttonSurface, in: Circle())
-                                                }
-                                                .buttonStyle(.plain)
-                                                .disabled(index == displayedHabits.count - 1)
+                                    HabitFeedCardView(
+                                        habit: habit,
+                                        logMap: logMap,
+                                        boxCells: precomputedCells,
+                                        isExpanded: isExpanded,
+                                        spotlightAccent: spotColor,
+                                        onOpenDetail: {
+                                            selectedHabitIDForDetail = habit.id
+                                        },
+                                        onToggleExpanded: {
+                                            withAnimation(ProMotionSpring.glide) {
+                                                expansionStore.toggle(habit.id)
                                             }
+                                        },
+                                        onQuickCheckIn: {
+                                            withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                                                handleQuickCheckIn(habit, logMap: logMap)
+                                            }
+                                        },
+                                        onLongPressQuantity: {
+                                            quantityAdjustHabit = habit
                                         }
-
-                                        NavigationLink {
-                                            HabitDetailView(habit: habit, allHabits: activeHabits, allLogs: allLogs)
-                                        } label: {
-                                            HabitFeedCardView(
-                                                habit: habit,
-                                                logMap: logMap,
-                                                spotlightAccent: spotColor,
-                                                onQuickCheckIn: {
-                                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
-                                                        handleQuickCheckIn(habit, logMap: logMap)
-                                                    }
-                                                },
-                                                onLongPressQuantity: {
-                                                    quantityAdjustHabit = habit
-                                                }
-                                            )
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(isReorderMode)
-                                    }
+                                    )
                                     .opacity(isBeingDragged ? 0.55 : 1.0)
                                     .scaleEffect(isBeingDragged ? 0.98 : 1.0)
                                     .staggeredEntrance(index: index)
@@ -369,7 +344,7 @@ struct HabitsListView: View {
                                         of: [UTType.text],
                                         delegate: HabitReorderDropDelegate(
                                             targetHabit: habit,
-                                            habits: activeHabits,
+                                            habits: orderedHabits,
                                             draggingHabitID: $draggingHabitID,
                                             onReorder: { reordered in
                                                 persistHabitOrder(reordered)
@@ -403,9 +378,9 @@ struct HabitsListView: View {
                     primePulse = true
                 }
             }
-            .sheet(isPresented: $showingAnalyticsSheet) {
-                if let first = activeHabits.first {
-                    HabitAnalyticsSheetView(habits: activeHabits, allLogs: allLogs, selectedHabitID: first.id)
+            .navigationDestination(item: $selectedHabitIDForDetail) { habitID in
+                if let habit = activeHabits.first(where: { $0.id == habitID }) ?? allHabits.first(where: { $0.id == habitID }) {
+                    HabitDetailView(habit: habit, allHabits: activeHabits, allLogs: allLogs)
                 }
             }
             .sheet(item: $quantityAdjustHabit) { habit in
@@ -682,18 +657,6 @@ struct HabitsListView: View {
 
     // MARK: - Habit Reordering Persistence & Widget Sync
 
-    private func moveHabit(at index: Int, direction: Int) {
-        let target = index + direction
-        guard activeHabits.indices.contains(index), activeHabits.indices.contains(target) else { return }
-        var reordered = activeHabits
-        let moved = reordered.remove(at: index)
-        reordered.insert(moved, at: target)
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-            persistHabitOrder(reordered)
-        }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    }
-
     private func persistHabitOrder(_ orderedHabits: [HabitItem]) {
         for (idx, habit) in orderedHabits.enumerated() {
             habit.sortOrder = idx
@@ -959,7 +922,11 @@ private struct TodayScoreHeroCard: View {
 private struct HabitFeedCardView: View {
     let habit: HabitItem
     let logMap: [String: HabitLog]
+    let boxCells: [HabitBoxCell]
+    let isExpanded: Bool
     var spotlightAccent: Color? = nil
+    let onOpenDetail: () -> Void
+    let onToggleExpanded: () -> Void
     let onQuickCheckIn: () -> Void
     let onLongPressQuantity: () -> Void
 
@@ -980,9 +947,9 @@ private struct HabitFeedCardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: isExpanded ? 13 : 11) {
             // Card Header Row
-            HStack(spacing: 12) {
+            HStack(spacing: 11) {
                 // 38x38 Tinted Rounded-Square Icon Badge
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(accent.opacity(0.18))
@@ -1015,7 +982,32 @@ private struct HabitFeedCardView: View {
                         .foregroundStyle(DailyOSTheme.eyebrow)
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
+
+                // Independent Expand/Collapse Arrow Button (14-Box Compact <-> 365-Box Expanded)
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onToggleExpanded()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(isExpanded ? accent : DailyOSTheme.eyebrow)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .frame(width: 28, height: 28)
+                        .background(
+                            isExpanded ? accent.opacity(0.16) : DailyOSTheme.inputSurface,
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle().stroke(
+                                isExpanded ? accent.opacity(0.35) : DailyOSTheme.hairline,
+                                lineWidth: 1
+                            )
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(MidnightPressButtonStyle())
+                .accessibilityLabel(isExpanded ? "Collapse to 14-day view" : "Expand to 365-day view")
 
                 // Interactive One-Tap Check-In Control with Visible Burst & Pop Bounce
                 ZStack {
@@ -1099,15 +1091,15 @@ private struct HabitFeedCardView: View {
                 }
             }
 
-            // Full-Width Compact Contribution Heatmap Grid (7 rows x 28 weeks)
-            HabitHeatmapGridView(
-                habit: habit,
-                logMap: logMap,
-                weeksCount: 28,
-                showAxes: false
+            // Left-to-Right Habit Progress Boxes: 14-Box Compact Row (Default) <-> 365-Box Expanded Grid
+            HabitProgressBoxesView(
+                cells: boxCells,
+                accent: accent,
+                isExpanded: isExpanded
             )
+            .equatable()
         }
-        .padding(spotlightAccent != nil ? 18 : 16)
+        .padding(spotlightAccent != nil ? (isExpanded ? 18 : 16) : (isExpanded ? 16 : 14))
         .ambientCard(
             accent: spotlightAccent ?? accent,
             cornerRadius: 22,
@@ -1117,6 +1109,10 @@ private struct HabitFeedCardView: View {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .stroke(spotlightAccent?.opacity(0.60) ?? Color.clear, lineWidth: spotlightAccent != nil ? 1.5 : 0)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .onTapGesture {
+            onOpenDetail()
+        }
         .animation(.spring(response: 0.42, dampingFraction: 0.82), value: spotlightAccent != nil)
     }
 }

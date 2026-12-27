@@ -133,7 +133,7 @@ struct SettingsView: View {
                         dangerZoneCard
 
                         // Visible Build & Feature Verification Tag
-                        Text("DailyOS v4.6.9 • Pure AlarmKit")
+                        Text("DailyOS v4.7.0 • Compact Habits")
                             .font(.system(size: 12, weight: .semibold, design: .rounded))
                             .foregroundStyle(DailyOSTheme.eyebrow.opacity(0.85))
                             .frame(maxWidth: .infinity, alignment: .center)
@@ -1356,7 +1356,7 @@ struct SettingsView: View {
                 Text("DATA & RESET")
                     .eyebrowStyle()
                 Spacer()
-                Text("DailyOS v4.6.9 • Pure AlarmKit")
+                Text("DailyOS v4.7.0 • Compact Habits")
                     .font(.system(size: 11, weight: .bold, design: .rounded))
                     .foregroundStyle(DailyOSTheme.solarAccent)
             }
@@ -1478,8 +1478,8 @@ struct SettingsView: View {
     }
 
     private var installedVersionDisplay: String {
-        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.6.9"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "29"
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.7.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "30"
         return "v\(short) (Build \(build))"
     }
 
